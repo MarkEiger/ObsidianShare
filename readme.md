@@ -1,0 +1,59 @@
+i started off by giving this prompt to claude
+```
+write an obsidian plugin to use docmost server refer to for the protocol, https://github.com/docmost/docmost, make it work with the free version, make it sync files both with syncing at command, and the hocuspocuswebscoket that syncs all the time, dont worry about differences of docmost and obsidian, as long as all     users are obsidian it will be fine, reply only with the most vital information, no filler words or progress updates    
+```
+  
+prompt 2:
+
+```
+in api.ts, list spaces didnt return anything event tho the api call succeded and found the space, there is an issue with the types, please fix, reply only with the most vital information, no filler words or progress updates
+```
+
+prompt 3:
+```
+now the button for selecting spaces just throws notices, which isnt conviniend, make it so a dropdown appears, and i can select the space i want, reply only with the most vital information reply only with the most vital information, no filler words or progress updatesiller words or progress updates 
+```
+
+prompt 4:
+```
+ make it so that the space name is shown instead of the id, its more user friendly, also at the very least, when choosing a space pull it, and if needed create the folder int which it is pulled, reply only with the most vital information, no filler words or progress updates
+  ```
+
+prompot 5
+```
+the pull feature didnt work, fix it so that i actually get the file, with its name and contents, add logs so its easier for me to debug, reply only with the most vital information, no filler words or progress updates 
+```
+
+prompt 6
+```
+i have got this error: POST /pages/sidebar-pages status 400 plugin:docmost-sync:1 [docmost-api] error body: {"message":["limit must not be greater than 100"],"error":"Bad Request","statusCode":400}, fix it, i guess this is what breaks the pull, reply only with the most vital information, no filler words or progress updates 
+```
+
+prompt 7
+```
+now the pull works, lets get to the real time collaboration, I get this error: plugin:docmost-sync:1 [docmost-api] ← POST /auth/collab-token status 400, plugin:docmost-sync:1 [docmost-api] error body: {"statusCode":400,"code":"FST_ERR_CTP_EMPTY_JSON_BODY","error":"Bad Request","message":"Body cannot be empty when content-type is set to 'application/json'"}, please fix it so it works in real time reply only with the most vital information, no filler words or progress updates 
+```
+
+prompt8
+```
+the real time collaboration does nothing, the auth works now, but i dont see my changes in docmost, nor the chnages i do in docmost in my obsidian, add logs upon every chnages that is send and received over the hocuspocuswebsocket, i want to see what happens insdie, reply only with the most vital information, no filler words or progress updates 
+```
+
+
+prompt9
+```
+on start i get this issue:
+Yjs was already imported. This breaks constructor checks and will lead to issues! - https://github.com/yjs/yjs/issues/438
+and got this a couple of times
+plugin:docmost-sync:16 Uncaught (in promise) ReferenceError: Cannot access 'o' before initialization
+    at Object.onStatus (plugin:docmost-sync:16:13175)
+    at Object.onStatus (plugin:docmost-sync:5:54679)
+    at cs.onStatus (plugin:docmost-sync:5:46635)
+    at Ke.attach (plugin:docmost-sync:5:33597)
+    at new cs (plugin:docmost-sync:5:46568)
+    at new Xr (plugin:docmost-sync:5:54471)
+    at us.open (plugin:docmost-sync:5:53820)
+    at async ps.attachActive (plugin:docmost-sync:16:13071)
+still i saw no syncing at all, not with a delay, just nothing
+do add a log for the file name used for remote
+```

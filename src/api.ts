@@ -1,0 +1,179 @@
+import { requestUrl, RequestUrlParam } from "obsidian";
+import { Page, Space } from "./types";
+
+type Paginated<T> =
+  | T[]
+  | { items: T[] }
+  | { data: T[] | { items: T[] } }
+  | Record<string, unknown>;
+
+function unwrapList<T>(r: Paginated<T>): T[] {
+  if (Array.isArray(r)) return r;
+  const obj = r as any;
+  if (Array.isArray(obj?.items)) return obj.items;
+  if (Array.isArray(obj?.data)) return obj.data;
+  if (Array.isArray(obj?.data?.items)) return obj.data.items;
+  return [];
+}
+
+function unwrapItem<T>(r: any): T {
+  if (r && typeof r === "object" && "data" in r && r.data && typeof r.data === "object" && !Array.isArray(r.data)) {
+    return r.data as T;
+  }
+  return r as T;
+}
+
+const LOG = "[docmost-api]";
+
+export class DocmostApi {
+  serverUrl: string;
+  token: string;
+
+  constructor(serverUrl: string, token = "") {
+    this.serverUrl = serverUrl.replace(/\/+$/, "");
+    this.token = token;
+  }
+
+  private base(): string {
+    return `${this.serverUrl}/api`;
+  }
+
+  private async request<T = any>(
+    path: string,
+    body?: unknown,
+    method: "POST" | "GET" = "POST",
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (this.token) {
+      headers["Authorization"] = `Bearer ${this.token}`;
+      headers["Cookie"] = `authToken=${this.token}`;
+    }
+    const url = `${this.base()}${path}`;
+    const payload = method === "POST" ? (body ?? {}) : body;
+    console.log(LOG, "→", method, url, payload ?? "");
+    const params: RequestUrlParam = {
+      url,
+      method,
+      headers,
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      throw: false,
+    };
+    const res = await requestUrl(params);
+    console.log(LOG, "←", method, path, "status", res.status);
+    if (res.status < 200 || res.status >= 300) {
+      console.error(LOG, "error body:", res.text);
+      throw new Error(
+        `Docmost ${method} ${path} -> ${res.status}: ${res.text?.slice(0, 200)}`,
+      );
+    }
+    if (path === "/auth/login") {
+      const h: any = res.headers || {};
+      const setCookie = h["set-cookie"] ?? h["Set-Cookie"];
+      const cookies: string[] = Array.isArray(setCookie)
+        ? setCookie
+        : typeof setCookie === "string"
+        ? [setCookie]
+        : [];
+      for (const c of cookies) {
+        const m = c.match(/authToken=([^;]+)/);
+        if (m) {
+          this.token = decodeURIComponent(m[1]);
+          console.log(LOG, "extracted authToken from cookie");
+          break;
+        }
+      }
+    }
+    let parsed: any;
+    try {
+      parsed = JSON.parse(res.text);
+    } catch {
+      parsed = res.text;
+    }
+    console.log(LOG, "body keys:", parsed && typeof parsed === "object" ? Object.keys(parsed) : typeof parsed);
+    return parsed as T;
+  }
+
+  async login(email: string, password: string): Promise<void> {
+    await this.request("/auth/login", { email, password });
+    if (!this.token) throw new Error("Login succeeded but no authToken cookie was returned");
+  }
+
+  async collabToken(): Promise<string> {
+    const r = await this.request<{ token: string } | { data: { token: string } }>("/auth/collab-token");
+    return unwrapItem<{ token: string }>(r).token;
+  }
+
+  async listSpaces(): Promise<Space[]> {
+    const r = await this.request<Paginated<Space>>("/spaces", {
+      page: 1,
+      limit: 100,
+    });
+    const items = unwrapList<Space>(r);
+    console.log(LOG, "listSpaces:", items.length, "spaces");
+    return items;
+  }
+
+  async sidebarPages(spaceId: string, pageId?: string): Promise<Page[]> {
+    const items: Page[] = [];
+    const limit = 100;
+    let page = 1;
+    while (true) {
+      const body: Record<string, unknown> = { spaceId, page, limit };
+      if (pageId) body.pageId = pageId;
+      const r = await this.request<any>("/pages/sidebar-pages", body);
+      const batch = unwrapList<Page>(r);
+      items.push(...batch);
+      const meta = r?.meta ?? r?.data?.meta;
+      const hasNext = meta?.hasNextPage ?? batch.length === limit;
+      console.log(LOG, "sidebarPages spaceId=", spaceId, "parent=", pageId ?? "(root)", "page=", page, "batch=", batch.length, "hasNext=", hasNext);
+      if (!hasNext || batch.length === 0) break;
+      page++;
+      if (page > 50) {
+        console.warn(LOG, "sidebarPages stopping pagination at page 50");
+        break;
+      }
+    }
+    return items;
+  }
+
+  async getPageMarkdown(pageId: string): Promise<Page & { content: string }> {
+    const r = await this.request<any>("/pages/info", { pageId, format: "markdown" });
+    const page = unwrapItem<Page & { content?: string }>(r);
+    console.log(LOG, "getPageMarkdown id=", pageId, "title=", page?.title, "contentLen=", page?.content?.length ?? 0);
+    return { ...page, content: typeof page.content === "string" ? page.content : "" } as Page & { content: string };
+  }
+
+  async createPage(opts: {
+    spaceId: string;
+    title: string;
+    content?: string;
+    parentPageId?: string;
+  }): Promise<Page> {
+    const r = await this.request<any>("/pages/create", {
+      spaceId: opts.spaceId,
+      title: opts.title,
+      parentPageId: opts.parentPageId,
+      content: opts.content ?? "",
+      format: "markdown",
+    });
+    return unwrapItem<Page>(r);
+  }
+
+  async updatePageMarkdown(pageId: string, content: string, title?: string): Promise<Page> {
+    const r = await this.request<any>("/pages/update", {
+      pageId,
+      title,
+      content,
+      format: "markdown",
+      operation: "replace",
+    });
+    return unwrapItem<Page>(r);
+  }
+
+  async deletePage(pageId: string): Promise<void> {
+    await this.request("/pages/delete", { pageId });
+  }
+}

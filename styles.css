@@ -1,0 +1,4 @@
+.docmost-modal input { width: 100%; margin-bottom: 8px; }
+.docmost-status { font-size: 0.85em; color: var(--text-muted); }
+.docmost-status.connected { color: var(--text-success); }
+.docmost-status.error { color: var(--text-error); }

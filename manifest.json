@@ -1,0 +1,9 @@
+{
+  "id": "docmost-sync",
+  "name": "Docmost Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sync notes with a Docmost server. Supports manual sync and live Hocuspocus WebSocket collaboration.",
+  "author": "obsidian-docmost-sync",
+  "isDesktopOnly": true
+}
