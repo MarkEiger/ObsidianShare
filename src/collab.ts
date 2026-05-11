@@ -85,19 +85,8 @@ export class CollabSession {
     this.doc = new Y.Doc();
     this.fragment = this.doc.getXmlFragment(FIELD);
 
-    this.doc.on("update", (update: Uint8Array, origin: any) => {
-      const fromRemote = origin === this.provider;
-      console.log(
-        LOG,
-        "doc update",
-        "bytes=",
-        update.byteLength,
-        "origin=",
-        fromRemote ? "REMOTE" : "LOCAL",
-        "fragLen=",
-        this.fragment.length,
-      );
-    });
+    // hot-path logging removed for latency; re-enable for deep debug:
+    // this.doc.on("update", (u, o) => console.log(LOG, "update", u.byteLength, o === this.provider ? "REMOTE" : "LOCAL"));
 
     this.provider = new HocuspocusProvider({
       websocketProvider: socket,
@@ -158,58 +147,84 @@ export class CollabSession {
       onDisconnect: () => console.log(LOG, pageId, "disconnect"),
     });
 
-    this.fragment.observeDeep((evts) => {
-      if (this.suppressEmit) {
-        console.log(LOG, pageId, "observeDeep suppressed (local write)");
-        return;
-      }
+    this.fragment.observeDeep(() => {
+      if (this.suppressEmit) return;
       const md = fragmentToMarkdown(this.fragment);
-      console.log(
-        LOG,
-        pageId,
-        "observeDeep fired events=",
-        evts.length,
-        "fragLen=",
-        this.fragment.length,
-        "mdLen=",
-        md.length,
-        "preview=",
-        md.slice(0, 80),
-      );
-      if (md === this.lastEmittedMd) {
-        console.log(LOG, pageId, "no md change, skip emit");
-        return;
-      }
+      if (md === this.lastEmittedMd) return;
       this.lastEmittedMd = md;
       this.events.onRemoteMarkdown(md);
     });
   }
 
   setMarkdown(md: string): void {
-    const current = fragmentToMarkdown(this.fragment);
-    if (current === md) {
-      console.log(LOG, this.pageId, "setMarkdown: identical, skipping");
-      return;
-    }
-    const nodes = markdownToNodes(md);
-    console.log(
-      LOG,
-      this.pageId,
-      "setMarkdown writing",
-      nodes.length,
-      "blocks, mdLen=",
-      md.length,
-    );
+    const t = this.ensureSinglePara();
+    const current = t.toString();
+    if (current === md) return;
+
+    let i = 0;
+    const min = Math.min(current.length, md.length);
+    while (i < min && current.charCodeAt(i) === md.charCodeAt(i)) i++;
+    let j = 0;
+    while (
+      j < current.length - i &&
+      j < md.length - i &&
+      current.charCodeAt(current.length - 1 - j) ===
+        md.charCodeAt(md.length - 1 - j)
+    )
+      j++;
+    const delLen = current.length - i - j;
+    const ins = md.substring(i, md.length - j);
+    if (delLen === 0 && ins.length === 0) return;
+
     this.suppressEmit = true;
     this.lastEmittedMd = md;
     try {
       this.doc.transact(() => {
-        if (this.fragment.length > 0) this.fragment.delete(0, this.fragment.length);
-        if (nodes.length) this.fragment.insert(0, nodes);
+        if (delLen > 0) t.delete(i, delLen);
+        if (ins.length > 0) t.insert(i, ins);
       });
     } finally {
       this.suppressEmit = false;
     }
+  }
+
+  private ensureSinglePara(): Y.XmlText {
+    let para: Y.XmlElement | null = null;
+    if (this.fragment.length === 0) {
+      this.doc.transact(() => {
+        const p = new Y.XmlElement("paragraph");
+        const t = new Y.XmlText();
+        p.insert(0, [t]);
+        this.fragment.insert(0, [p]);
+      });
+      para = this.fragment.get(0) as Y.XmlElement;
+    } else {
+      const first = this.fragment.get(0);
+      if (first instanceof Y.XmlElement && first.nodeName === "paragraph" && this.fragment.length === 1) {
+        para = first;
+      } else {
+        const flat = fragmentToMarkdown(this.fragment);
+        this.doc.transact(() => {
+          this.fragment.delete(0, this.fragment.length);
+          const p = new Y.XmlElement("paragraph");
+          const t = new Y.XmlText();
+          if (flat.length) t.insert(0, flat);
+          p.insert(0, [t]);
+          this.fragment.insert(0, [p]);
+        });
+        para = this.fragment.get(0) as Y.XmlElement;
+      }
+    }
+    let t = para!.get(0);
+    if (!(t instanceof Y.XmlText)) {
+      const fresh = new Y.XmlText();
+      this.doc.transact(() => {
+        if (para!.length > 0) para!.delete(0, para!.length);
+        para!.insert(0, [fresh]);
+      });
+      t = fresh;
+    }
+    return t as Y.XmlText;
   }
 
   getMarkdown(): string {

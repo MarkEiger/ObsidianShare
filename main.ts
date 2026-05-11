@@ -1,4 +1,4 @@
-import { Notice, Plugin, TFile, debounce } from "obsidian";
+import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { DocmostApi } from "./src/api";
 import { CollabClient, CollabSession, deriveCollabUrl } from "./src/collab";
 import { SyncEngine, hash } from "./src/sync";
@@ -110,20 +110,24 @@ export default class DocmostPlugin extends Plugin {
     );
 
     this.registerEvent(
+      this.app.workspace.on("editor-change", (editor, info) => {
+        if (!this._activeSession || !this._activeFile) return;
+        if (this._suppressEditorSync) return;
+        const file = (info as any)?.file as TFile | undefined;
+        if (!file || file.path !== this._activeFile.path) return;
+        const content = editor.getValue();
+        this._activeSession.setMarkdown(content);
+      }),
+    );
+
+    this.registerEvent(
       this.app.vault.on("modify", (f) => {
         if (!(f instanceof TFile)) return;
-        if (f !== this._activeFile) {
-          console.log("[docmost-plugin] modify ignored (not active):", f.path);
-          return;
-        }
-        if (!this._activeSession) {
-          console.log("[docmost-plugin] modify ignored (no session):", f.path);
-          return;
-        }
-        if (this._suppressEditorSync) {
-          console.log("[docmost-plugin] modify suppressed (remote write):", f.path);
-          return;
-        }
+        if (f !== this._activeFile) return;
+        if (!this._activeSession) return;
+        if (this._suppressEditorSync) return;
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        if (view && view.file && view.file.path === f.path) return;
         this.pushLocalToCollab(f);
       }),
     );
@@ -226,25 +230,8 @@ export default class DocmostPlugin extends Plugin {
       onStatus: (s) => {
         console.log(LOG, filePath, "status →", s);
       },
-      onRemoteMarkdown: async (md) => {
-        console.log(LOG, "remote→local", filePath, "len=", md.length);
-        const target = this.app.vault.getAbstractFileByPath(filePath);
-        if (!(target instanceof TFile)) {
-          console.warn(LOG, "no target file found in vault for", filePath);
-          return;
-        }
-        const current = await this.app.vault.read(target);
-        if (current === md) {
-          console.log(LOG, "skipping write — vault matches remote");
-          return;
-        }
-        this._suppressEditorSync = true;
-        try {
-          await this.app.vault.modify(target, md);
-          console.log(LOG, "vault.modify OK len=", md.length);
-        } finally {
-          setTimeout(() => (this._suppressEditorSync = false), 50);
-        }
+      onRemoteMarkdown: (md) => {
+        this.applyRemoteToFile(filePath, md);
       },
     });
     this._activeSession = session;
@@ -252,20 +239,54 @@ export default class DocmostPlugin extends Plugin {
     session.seedIfEmpty(initialLocal);
   }
 
-  private pushLocalToCollab = debounce(
-    async (file: TFile) => {
-      const LOG = "[docmost-plugin]";
-      if (!this._activeSession) {
-        console.log(LOG, "pushLocal: no active session");
-        return;
+  private async pushLocalToCollab(file: TFile): Promise<void> {
+    if (!this._activeSession) return;
+    let content: string;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (view && view.file && view.file.path === file.path) {
+      content = view.editor.getValue();
+    } else {
+      content = await this.app.vault.cachedRead(file);
+    }
+    this._activeSession.setMarkdown(content);
+  }
+
+  private applyRemoteToFile(filePath: string, md: string): void {
+    const target = this.app.vault.getAbstractFileByPath(filePath);
+    if (!(target instanceof TFile)) return;
+
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (view && view.file && view.file.path === filePath) {
+      const editor = view.editor;
+      const current = editor.getValue();
+      if (current === md) return;
+      let i = 0;
+      const min = Math.min(current.length, md.length);
+      while (i < min && current.charCodeAt(i) === md.charCodeAt(i)) i++;
+      let j = 0;
+      while (
+        j < current.length - i &&
+        j < md.length - i &&
+        current.charCodeAt(current.length - 1 - j) ===
+          md.charCodeAt(md.length - 1 - j)
+      )
+        j++;
+      const from = editor.offsetToPos(i);
+      const to = editor.offsetToPos(current.length - j);
+      this._suppressEditorSync = true;
+      try {
+        editor.replaceRange(md.substring(i, md.length - j), from, to);
+      } finally {
+        this._suppressEditorSync = false;
       }
-      const content = await this.app.vault.read(file);
-      console.log(LOG, "local→remote", file.path, "len=", content.length);
-      this._activeSession.setMarkdown(content);
-    },
-    250,
-    true,
-  );
+      return;
+    }
+
+    this._suppressEditorSync = true;
+    this.app.vault.modify(target, md).finally(() => {
+      this._suppressEditorSync = false;
+    });
+  }
 
   private async guard(fn: () => Promise<void>): Promise<void> {
     try {

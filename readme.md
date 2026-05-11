@@ -55,5 +55,5 @@ plugin:docmost-sync:16 Uncaught (in promise) ReferenceError: Cannot access 'o' b
     at us.open (plugin:docmost-sync:5:53820)
     at async ps.attachActive (plugin:docmost-sync:16:13071)
 still i saw no syncing at all, not with a delay, just nothing
-do add a log for the file name used for remote
+do add a log for the file name used for remote, it might use the folder which is unique to obsidian and adding it to the path, resulting in a different name,remove it if thats the case,  reply only with the most vital information, no filler words or progress updates 
 ```
