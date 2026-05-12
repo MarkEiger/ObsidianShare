@@ -34,23 +34,24 @@ export default class DocmostPlugin extends Plugin {
       callback: () =>
         this.guard(async () => {
           await this.ensureSync();
-          const { pushed, pulled } = await this._sync!.syncAll(
-            this.settings.defaultSpaceId,
-          );
+          const { pushed, pulled } = await this._sync!.syncAll(this.settings.spaces);
           new Notice(`Docmost: pushed ${pushed}, pulled ${pulled}`);
         }),
     });
 
     this.addCommand({
-      id: "docmost-pull-space",
-      name: "Docmost: Pull entire default space",
+      id: "docmost-pull-all-spaces",
+      name: "Docmost: Pull all enabled spaces",
       callback: () =>
         this.guard(async () => {
           await this.ensureSync();
-          if (!this.settings.defaultSpaceId)
-            throw new Error("Set a default space ID in settings");
-          const n = await this._sync!.pullSpace(this.settings.defaultSpaceId);
-          new Notice(`Docmost: pulled ${n} pages`);
+          const enabled = this.settings.spaces.filter((s) => s.enabled);
+          if (!enabled.length) throw new Error("No enabled spaces configured");
+          let total = 0;
+          for (const s of enabled) {
+            total += await this._sync!.pullSpace(s.spaceId, s.folder);
+          }
+          new Notice(`Docmost: pulled ${total} pages from ${enabled.length} space(s)`);
         }),
     });
 
@@ -63,10 +64,13 @@ export default class DocmostPlugin extends Plugin {
         if (checking) return true;
         this.guard(async () => {
           await this.ensureSync();
-          if (!this.settings.defaultSpaceId)
-            throw new Error("Set a default space ID in settings");
-          await this._sync!.pushFile(file, this.settings.defaultSpaceId);
-          new Notice(`Docmost: pushed ${file.basename}`);
+          const s = this._sync!.spaceForFile(file.path, this.settings.spaces);
+          if (!s)
+            throw new Error(
+              "This note is not inside any configured Docmost space folder.",
+            );
+          await this._sync!.pushFile(file, s.spaceId);
+          new Notice(`Docmost: pushed ${file.basename} → "${s.spaceName}"`);
         });
         return true;
       },
@@ -161,15 +165,15 @@ export default class DocmostPlugin extends Plugin {
     await this.saveSettings();
   }
 
-  async pullSpace(spaceId: string): Promise<number> {
+  async pullSpace(spaceId: string, folder: string): Promise<number> {
     await this.ensureSync();
-    return this._sync!.pullSpace(spaceId);
+    return this._sync!.pullSpace(spaceId, folder);
   }
 
   private async ensureSync(): Promise<void> {
     if (!this.settings.authToken) throw new Error("Sign in to Docmost first");
     if (!this._sync) {
-      this._sync = new SyncEngine(this.app, this.api(), this.settings.syncFolder);
+      this._sync = new SyncEngine(this.app, this.api());
       await this._sync.load();
     }
   }
@@ -298,7 +302,18 @@ export default class DocmostPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const raw = (await this.loadData()) ?? {};
+    const merged = Object.assign({}, DEFAULT_SETTINGS, raw);
+    if (!Array.isArray(merged.spaces)) merged.spaces = [];
+    if (raw.defaultSpaceId && !merged.spaces.find((s: any) => s.spaceId === raw.defaultSpaceId)) {
+      merged.spaces.push({
+        spaceId: raw.defaultSpaceId,
+        spaceName: raw.defaultSpaceName || raw.defaultSpaceId,
+        folder: raw.syncFolder || "Docmost",
+        enabled: true,
+      });
+    }
+    this.settings = merged;
   }
 
   async saveSettings(): Promise<void> {

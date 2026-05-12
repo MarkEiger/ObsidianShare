@@ -1,6 +1,6 @@
 import { App, TFile, normalizePath, Notice } from "obsidian";
 import { DocmostApi } from "./api";
-import { Mapping, PageMapping, Page } from "./types";
+import { Mapping, PageMapping, Page, SpaceMapping } from "./types";
 
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
 const LOG = "[docmost-sync]";
@@ -11,7 +11,6 @@ export class SyncEngine {
   constructor(
     private app: App,
     private api: DocmostApi,
-    private syncFolder: string,
   ) {}
 
   async load(): Promise<void> {
@@ -53,9 +52,9 @@ export class SyncEngine {
     return undefined;
   }
 
-  async pullSpace(spaceId: string): Promise<number> {
-    console.log(LOG, "pullSpace start spaceId=", spaceId, "syncFolder=", this.syncFolder);
-    const base = normalizePath(this.syncFolder);
+  async pullSpace(spaceId: string, folder: string): Promise<number> {
+    console.log(LOG, "pullSpace start spaceId=", spaceId, "folder=", folder);
+    const base = normalizePath(folder);
     await this.ensureDir(base);
     console.log(LOG, "ensured base dir:", base);
 
@@ -137,10 +136,13 @@ export class SyncEngine {
     return true;
   }
 
-  async syncAll(spaceId: string): Promise<{ pushed: number; pulled: number }> {
+  async syncAll(spaces: SpaceMapping[]): Promise<{ pushed: number; pulled: number }> {
     let pushed = 0;
     let pulled = 0;
+    const enabledIds = new Set(spaces.filter((s) => s.enabled).map((s) => s.spaceId));
+
     for (const [path, m] of Object.entries({ ...this.mapping })) {
+      if (!enabledIds.has(m.spaceId)) continue;
       const file = this.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) continue;
       const local = await this.app.vault.read(file);
@@ -163,22 +165,24 @@ export class SyncEngine {
       }
       m.remoteUpdatedAt = remote.updatedAt;
     }
-    if (spaceId) {
-      const folder = normalizePath(this.syncFolder);
-      const files = this.app.vault.getMarkdownFiles().filter((f) =>
-        f.path.startsWith(folder + "/"),
-      );
+
+    for (const s of spaces) {
+      if (!s.enabled) continue;
+      const folder = normalizePath(s.folder);
+      const files = this.app.vault
+        .getMarkdownFiles()
+        .filter((f) => f.path === folder || f.path.startsWith(folder + "/"));
       for (const f of files) {
         if (this.getMapping(f.path)) continue;
         const content = await this.app.vault.read(f);
         const p = await this.api.createPage({
-          spaceId,
+          spaceId: s.spaceId,
           title: f.basename,
           content,
         });
         this.setMapping(f.path, {
           pageId: p.id,
-          spaceId,
+          spaceId: s.spaceId,
           lastSyncedHash: hash(content),
         });
         pushed++;
@@ -186,6 +190,23 @@ export class SyncEngine {
     }
     await this.save();
     return { pushed, pulled };
+  }
+
+  spaceForFile(path: string, spaces: SpaceMapping[]): SpaceMapping | undefined {
+    const existing = this.getMapping(path);
+    if (existing) {
+      const s = spaces.find((x) => x.spaceId === existing.spaceId);
+      if (s) return s;
+    }
+    let best: SpaceMapping | undefined;
+    for (const s of spaces) {
+      if (!s.enabled) continue;
+      const folder = normalizePath(s.folder);
+      if (path === folder || path.startsWith(folder + "/")) {
+        if (!best || s.folder.length > best.folder.length) best = s;
+      }
+    }
+    return best;
   }
 
   private async ensureDir(path: string): Promise<void> {

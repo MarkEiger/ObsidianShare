@@ -1,11 +1,16 @@
+export interface SpaceMapping {
+  spaceId: string;
+  spaceName: string;
+  folder: string;
+  enabled: boolean;
+}
+
 export interface DocmostSettings {
   serverUrl: string;
   email: string;
   password: string;
   authToken: string;
-  defaultSpaceId: string;
-  defaultSpaceName: string;
-  syncFolder: string;
+  spaces: SpaceMapping[];
   realtime: boolean;
 }
 
@@ -14,9 +19,7 @@ export const DEFAULT_SETTINGS: DocmostSettings = {
   email: "",
   password: "",
   authToken: "",
-  defaultSpaceId: "",
-  defaultSpaceName: "",
-  syncFolder: "Docmost",
+  spaces: [],
   realtime: false,
 };
 
