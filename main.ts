@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { DocmostApi } from "./src/api";
 import { CollabClient, CollabSession, deriveCollabUrl } from "./src/collab";
 import { DocmostSocket } from "./src/socket";
@@ -15,6 +15,7 @@ export default class DocmostPlugin extends Plugin {
   private _activeSession: CollabSession | null = null;
   private _activeFile: TFile | null = null;
   private _suppressEditorSync = false;
+  private _seenPaths = new Set<string>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -71,7 +72,7 @@ export default class DocmostPlugin extends Plugin {
             throw new Error(
               "This note is not inside any configured Docmost space folder.",
             );
-          await this._sync!.pushFile(file, s.spaceId);
+          await this._sync!.pushFile(file, s.spaceId, s.folder);
           new Notice(`Docmost: pushed ${file.basename} → "${s.spaceName}"`);
         });
         return true;
@@ -140,17 +141,44 @@ export default class DocmostPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("rename", (f, oldPath) => {
-        if (!(f instanceof TFile) || f.extension !== "md") return;
-        this.onVaultRename(f, oldPath).catch((e) =>
-          console.error("[docmost-plugin] rename handling failed", e),
-        );
+        if (f instanceof TFile && f.extension === "md") {
+          this.onVaultRename(f, oldPath).catch((e) =>
+            console.error("[docmost-plugin] rename handling failed", e),
+          );
+        } else if (f instanceof TFolder) {
+          this.onVaultRenameFolder(f, oldPath).catch((e) =>
+            console.error("[docmost-plugin] folder rename handling failed", e),
+          );
+        }
+      }),
+    );
+
+    this.registerEvent(
+      this.app.vault.on("create", (f) => {
+        if (this._seenPaths.has(f.path)) return;
+        this._seenPaths.add(f.path);
+        if (f instanceof TFolder) {
+          this.onVaultCreateFolder(f).catch((e) =>
+            console.error("[docmost-plugin] folder create handling failed", e),
+          );
+        }
       }),
     );
 
     this.app.workspace.onLayoutReady(() => {
+      this.primeSeenPaths();
       if (this.settings.authToken) this.ensureSocket();
       if (this.settings.realtime) this.startRealtime();
     });
+  }
+
+  private primeSeenPaths(): void {
+    this._seenPaths.clear();
+    const walk = (af: TAbstractFile) => {
+      this._seenPaths.add(af.path);
+      if (af instanceof TFolder) for (const c of af.children) walk(c);
+    };
+    walk(this.app.vault.getRoot());
   }
 
   private async onVaultRename(file: TFile, oldPath: string): Promise<void> {
@@ -170,9 +198,8 @@ export default class DocmostPlugin extends Plugin {
 
     const m = this._sync!.getMapping(file.path)!;
     try {
-      const content = await this.app.vault.cachedRead(file);
       console.log(LOG, "rename: updating remote title for", m.pageId, "→", file.basename);
-      const updated = await this.api().updatePageMarkdown(m.pageId, content, file.basename);
+      const updated = await this.api().updatePageTitle(m.pageId, file.basename);
       this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
         title: file.basename,
         slugId: (updated as any)?.slugId,
@@ -183,6 +210,57 @@ export default class DocmostPlugin extends Plugin {
     } catch (e: any) {
       console.error(LOG, "rename: remote update failed", e);
       new Notice(`Docmost: rename failed — ${e.message ?? e}`);
+    }
+  }
+
+  private async onVaultCreateFolder(folder: TFolder): Promise<void> {
+    const LOG = "[docmost-plugin]";
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    const s = this._sync!.spaceForFile(folder.path, this.settings.spaces);
+    if (!s) {
+      console.log(LOG, "folder create ignored (not in synced space):", folder.path);
+      return;
+    }
+    try {
+      const parentPageId = await this._sync!.ensureAncestorPages(
+        folder.path + "/_dummy.md",
+        s.folder,
+        s.spaceId,
+      );
+      const id = await this._sync!.ensureFolderPage(folder.path, folder.name, s.spaceId, parentPageId);
+      await this._sync!.save();
+      console.log(LOG, "folder create → ensured page", id, "for", folder.path);
+    } catch (e: any) {
+      console.error(LOG, "folder create failed", e);
+      new Notice(`Docmost: folder create failed — ${e.message ?? e}`);
+    }
+  }
+
+  private async onVaultRenameFolder(folder: TFolder, oldPath: string): Promise<void> {
+    const LOG = "[docmost-plugin]";
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+
+    const result = this._sync!.renameFolder(oldPath, folder.path);
+    console.log(LOG, "folder rename", oldPath, "→", folder.path, "result=", result);
+    if (!result.folderRekeyed && result.descendants === 0) return;
+    await this._sync!.save();
+
+    const m = this._sync!.getMapping(folder.path);
+    if (!m) return;
+    try {
+      const updated = await this.api().updatePageTitle(m.pageId, folder.name);
+      this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
+        title: folder.name,
+        slugId: (updated as any)?.slugId,
+        parentPageId: updated?.parentPageId ?? null,
+        icon: updated?.icon ?? null,
+      });
+      new Notice(`Docmost: renamed folder page → "${folder.name}"`);
+    } catch (e: any) {
+      console.error(LOG, "folder rename remote failed", e);
+      new Notice(`Docmost: folder rename failed — ${e.message ?? e}`);
     }
   }
 
@@ -290,7 +368,7 @@ export default class DocmostPlugin extends Plugin {
       console.log(LOG, "attachActive: auto-creating remote page for", file.path, "in space", s.spaceName);
       new Notice(`Docmost: creating remote page for "${file.basename}" in "${s.spaceName}"…`);
       try {
-        await this._sync!.pushFile(file, s.spaceId);
+        await this._sync!.pushFile(file, s.spaceId, s.folder);
         m = this._sync!.getMapping(file.path);
       } catch (e: any) {
         console.error(LOG, "auto-create failed for", file.path, e);

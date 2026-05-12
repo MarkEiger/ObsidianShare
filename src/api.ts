@@ -162,6 +162,11 @@ export class DocmostApi {
     return unwrapItem<Page>(r);
   }
 
+  async updatePageTitle(pageId: string, title: string): Promise<Page> {
+    const r = await this.request<any>("/pages/update", { pageId, title });
+    return unwrapItem<Page>(r);
+  }
+
   async updatePageMarkdown(pageId: string, content: string, title?: string): Promise<Page> {
     const r = await this.request<any>("/pages/update", {
       pageId,

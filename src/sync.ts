@@ -81,6 +81,74 @@ export class SyncEngine {
     return undefined;
   }
 
+  async ensureFolderPage(
+    folderPath: string,
+    folderName: string,
+    spaceId: string,
+    parentPageId: string | null,
+  ): Promise<string> {
+    const existing = this.getMapping(folderPath);
+    if (existing) return existing.pageId;
+    console.log(LOG, "ensureFolderPage create", { folderPath, folderName, parentPageId });
+    const p = await this.api.createPage({
+      spaceId,
+      title: folderName,
+      parentPageId: parentPageId ?? undefined,
+      content: "",
+    });
+    this.setMapping(folderPath, {
+      pageId: p.id,
+      spaceId,
+      lastSyncedHash: hash(""),
+    });
+    this.socket?.emitAddTreeNode(spaceId, parentPageId, this.treeNodeFromPage(p));
+    return p.id;
+  }
+
+  async ensureAncestorPages(
+    childPath: string,
+    spaceFolder: string,
+    spaceId: string,
+  ): Promise<string | null> {
+    const base = normalizePath(spaceFolder).replace(/\/+$/, "");
+    if (!base) return null;
+    const childLc = childPath.toLowerCase();
+    const baseLc = base.toLowerCase();
+    let rel: string;
+    if (childLc === baseLc) return null;
+    if (childLc.startsWith(baseLc + "/")) {
+      rel = childPath.slice(base.length + 1);
+    } else {
+      return null;
+    }
+    const parts = rel.split("/").slice(0, -1);
+    let parentId: string | null = null;
+    let cur = base;
+    for (const part of parts) {
+      cur = cur + "/" + part;
+      parentId = await this.ensureFolderPage(cur, part, spaceId, parentId);
+    }
+    return parentId;
+  }
+
+  renameFolder(oldPath: string, newPath: string): { folderRekeyed: boolean; descendants: number } {
+    let folderRekeyed = false;
+    if (this.mapping[oldPath]) {
+      this.mapping[newPath] = this.mapping[oldPath];
+      delete this.mapping[oldPath];
+      folderRekeyed = true;
+    }
+    let descendants = 0;
+    for (const key of Object.keys(this.mapping)) {
+      if (key.startsWith(oldPath + "/")) {
+        this.mapping[newPath + key.slice(oldPath.length)] = this.mapping[key];
+        delete this.mapping[key];
+        descendants++;
+      }
+    }
+    return { folderRekeyed, descendants };
+  }
+
   async pullSpace(spaceId: string, folder: string): Promise<number> {
     console.log(LOG, "pullSpace start spaceId=", spaceId, "folder=", folder);
     const base = normalizePath(folder);
@@ -122,6 +190,12 @@ export class SyncEngine {
         if (children.length) {
           const dir = normalizePath(`${parentDir}/${safeTitle}`);
           await this.ensureDir(dir);
+          this.setMapping(dir, {
+            pageId: p.id,
+            spaceId,
+            remoteUpdatedAt: full.updatedAt,
+            lastSyncedHash: hash(full.content),
+          });
           await walk(children, dir, depth + 1);
         }
       }
@@ -132,7 +206,7 @@ export class SyncEngine {
     return count;
   }
 
-  async pushFile(file: TFile, spaceId: string): Promise<void> {
+  async pushFile(file: TFile, spaceId: string, spaceFolder: string): Promise<void> {
     const content = await this.app.vault.read(file);
     const existing = this.getMapping(file.path);
     const title = file.basename;
@@ -146,17 +220,19 @@ export class SyncEngine {
         icon: updated?.icon ?? null,
       });
     } else {
-      const p = await this.api.createPage({ spaceId, title, content });
+      const parentPageId = await this.ensureAncestorPages(file.path, spaceFolder, spaceId);
+      const p = await this.api.createPage({
+        spaceId,
+        title,
+        parentPageId: parentPageId ?? undefined,
+        content,
+      });
       this.setMapping(file.path, {
         pageId: p.id,
         spaceId,
         lastSyncedHash: hash(content),
       });
-      this.socket?.emitAddTreeNode(
-        spaceId,
-        p.parentPageId ?? null,
-        this.treeNodeFromPage(p),
-      );
+      this.socket?.emitAddTreeNode(spaceId, parentPageId, this.treeNodeFromPage(p));
     }
     await this.save();
   }
@@ -211,9 +287,11 @@ export class SyncEngine {
       for (const f of files) {
         if (this.getMapping(f.path)) continue;
         const content = await this.app.vault.read(f);
+        const parentPageId = await this.ensureAncestorPages(f.path, s.folder, s.spaceId);
         const p = await this.api.createPage({
           spaceId: s.spaceId,
           title: f.basename,
+          parentPageId: parentPageId ?? undefined,
           content,
         });
         this.setMapping(f.path, {
@@ -221,6 +299,7 @@ export class SyncEngine {
           spaceId: s.spaceId,
           lastSyncedHash: hash(content),
         });
+        this.socket?.emitAddTreeNode(s.spaceId, parentPageId, this.treeNodeFromPage(p));
         pushed++;
       }
     }
