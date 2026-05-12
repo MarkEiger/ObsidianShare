@@ -8,7 +8,7 @@ const prod = process.argv[2] === "production";
 const ctx = await esbuild.context({
   entryPoints: ["main.ts"],
   bundle: true,
-  external: ["obsidian", "electron", "@codemirror/*", "@lezer/*"],
+  external: ["obsidian", "electron", "@codemirror/*", "@lezer/*", "ws"],
   format: "cjs",
   target: "es2020",
   platform: "browser",

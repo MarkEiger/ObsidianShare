@@ -1,5 +1,6 @@
 import { App, TFile, normalizePath, Notice } from "obsidian";
 import { DocmostApi } from "./api";
+import { DocmostSocket, TreeNodeData } from "./socket";
 import { Mapping, PageMapping, Page, SpaceMapping } from "./types";
 
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
@@ -11,7 +12,28 @@ export class SyncEngine {
   constructor(
     private app: App,
     private api: DocmostApi,
+    private socket: DocmostSocket | null = null,
   ) {}
+
+  setSocket(socket: DocmostSocket | null): void {
+    this.socket = socket;
+  }
+
+  private treeNodeFromPage(p: Page): TreeNodeData {
+    return {
+      id: p.id,
+      slugId: p.slugId,
+      name: p.title,
+      title: p.title,
+      icon: p.icon ?? null,
+      position: (p as any).position,
+      spaceId: p.spaceId,
+      parentPageId: p.parentPageId ?? null,
+      hasChildren: false,
+      children: [],
+      creatorId: (p as any).creatorId,
+    };
+  }
 
   async load(): Promise<void> {
     try {
@@ -43,6 +65,13 @@ export class SyncEngine {
 
   removeMapping(path: string): void {
     delete this.mapping[path];
+  }
+
+  renameMapping(oldPath: string, newPath: string): boolean {
+    if (!this.mapping[oldPath]) return false;
+    this.mapping[newPath] = this.mapping[oldPath];
+    delete this.mapping[oldPath];
+    return true;
   }
 
   findByPageId(pageId: string): { path: string; m: PageMapping } | undefined {
@@ -108,19 +137,26 @@ export class SyncEngine {
     const existing = this.getMapping(file.path);
     const title = file.basename;
     if (existing) {
-      await this.api.updatePageMarkdown(existing.pageId, content, title);
+      const updated = await this.api.updatePageMarkdown(existing.pageId, content, title);
       existing.lastSyncedHash = hash(content);
-    } else {
-      const p = await this.api.createPage({
-        spaceId,
+      this.socket?.emitUpdateOne(spaceId, existing.pageId, {
         title,
-        content,
+        slugId: (updated as any)?.slugId,
+        parentPageId: updated?.parentPageId ?? null,
+        icon: updated?.icon ?? null,
       });
+    } else {
+      const p = await this.api.createPage({ spaceId, title, content });
       this.setMapping(file.path, {
         pageId: p.id,
         spaceId,
         lastSyncedHash: hash(content),
       });
+      this.socket?.emitAddTreeNode(
+        spaceId,
+        p.parentPageId ?? null,
+        this.treeNodeFromPage(p),
+      );
     }
     await this.save();
   }
@@ -196,16 +232,26 @@ export class SyncEngine {
     const existing = this.getMapping(path);
     if (existing) {
       const s = spaces.find((x) => x.spaceId === existing.spaceId);
-      if (s) return s;
-    }
-    let best: SpaceMapping | undefined;
-    for (const s of spaces) {
-      if (!s.enabled) continue;
-      const folder = normalizePath(s.folder);
-      if (path === folder || path.startsWith(folder + "/")) {
-        if (!best || s.folder.length > best.folder.length) best = s;
+      if (s) {
+        console.log(LOG, "spaceForFile via existing mapping:", path, "→", s.spaceName);
+        return s;
       }
     }
+    const pathLc = path.toLowerCase();
+    let best: SpaceMapping | undefined;
+    const considered: Array<{ name: string; folder: string; norm: string; enabled: boolean; match: boolean }> = [];
+    for (const s of spaces) {
+      const norm = normalizePath((s.folder ?? "").trim()).replace(/\/+$/, "");
+      const match =
+        s.enabled &&
+        norm.length > 0 &&
+        (pathLc === norm.toLowerCase() || pathLc.startsWith(norm.toLowerCase() + "/"));
+      considered.push({ name: s.spaceName, folder: s.folder, norm, enabled: s.enabled, match });
+      if (match) {
+        if (!best || norm.length > normalizePath(best.folder).length) best = s;
+      }
+    }
+    console.log(LOG, "spaceForFile resolve", { path, considered, picked: best?.spaceName ?? null });
     return best;
   }
 

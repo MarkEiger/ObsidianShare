@@ -71,5 +71,39 @@ now its instantanious too
 what else is left?
 1) make it work with new files being created
 2) make it sync files being deleted
-3) make it work on the root folder
+3) make the settings a mapping of space to folder allowing for multiple
 4) make the space a dropdown isntead of a button and a field
+
+prompt 11:
+```
+make the settings a mapping of space to folder allowing for multiple spaces at the same time, each in itw own folder, make the selection more of a mapping of spaces, with the option of enabled/disabled and folder
+reply only with the most vital information, no filler words or progress updates 
+```
+
+now all i got left is:
+1) make it work with new files being created
+2) make it sync files being deleted
+
+prompt 12:
+```
+make it so that every new file i create within obsidian is automatically pushed to the server, so that everything always is up to date reply only with the most vital information, no filler words or progress updates 
+```
+
+prompt 13:
+```
+I still get the error of this page isnt mapped, push it first, instead of this notice, just push the page
+```
+
+prompt 14:
+```
+now its broken, in doestn work, but rather containates some files together and everything looks broken, please fix
+```
+
+here i reverted back to prompt 11
+
+now all i got left is:
+1) make it work with new files being created, deleted, renamed etc
+2) make it sync files being deleted
+3) display other users cursors live
+4) understand the code and un-spaghetti it
+5) support fodlers structure

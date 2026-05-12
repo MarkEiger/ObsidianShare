@@ -1,6 +1,7 @@
 import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { DocmostApi } from "./src/api";
 import { CollabClient, CollabSession, deriveCollabUrl } from "./src/collab";
+import { DocmostSocket } from "./src/socket";
 import { SyncEngine, hash } from "./src/sync";
 import { DocmostSettingsTab } from "./src/settings";
 import { DEFAULT_SETTINGS, DocmostSettings } from "./src/types";
@@ -10,6 +11,7 @@ export default class DocmostPlugin extends Plugin {
   private _api: DocmostApi | null = null;
   private _sync: SyncEngine | null = null;
   private _collab: CollabClient | null = null;
+  private _socket: DocmostSocket | null = null;
   private _activeSession: CollabSession | null = null;
   private _activeFile: TFile | null = null;
   private _suppressEditorSync = false;
@@ -136,13 +138,57 @@ export default class DocmostPlugin extends Plugin {
       }),
     );
 
-    if (this.settings.realtime) {
-      this.app.workspace.onLayoutReady(() => this.startRealtime());
+    this.registerEvent(
+      this.app.vault.on("rename", (f, oldPath) => {
+        if (!(f instanceof TFile) || f.extension !== "md") return;
+        this.onVaultRename(f, oldPath).catch((e) =>
+          console.error("[docmost-plugin] rename handling failed", e),
+        );
+      }),
+    );
+
+    this.app.workspace.onLayoutReady(() => {
+      if (this.settings.authToken) this.ensureSocket();
+      if (this.settings.realtime) this.startRealtime();
+    });
+  }
+
+  private async onVaultRename(file: TFile, oldPath: string): Promise<void> {
+    const LOG = "[docmost-plugin]";
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+
+    const moved = this._sync!.renameMapping(oldPath, file.path);
+    if (!moved) {
+      console.log(LOG, "rename ignored (no mapping for", oldPath + ")");
+      return;
+    }
+    if (this._activeFile && this._activeFile.path === oldPath) {
+      this._activeFile = file;
+    }
+    await this._sync!.save();
+
+    const m = this._sync!.getMapping(file.path)!;
+    try {
+      const content = await this.app.vault.cachedRead(file);
+      console.log(LOG, "rename: updating remote title for", m.pageId, "→", file.basename);
+      const updated = await this.api().updatePageMarkdown(m.pageId, content, file.basename);
+      this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
+        title: file.basename,
+        slugId: (updated as any)?.slugId,
+        parentPageId: updated?.parentPageId ?? null,
+        icon: updated?.icon ?? null,
+      });
+      new Notice(`Docmost: renamed remote page → "${file.basename}"`);
+    } catch (e: any) {
+      console.error(LOG, "rename: remote update failed", e);
+      new Notice(`Docmost: rename failed — ${e.message ?? e}`);
     }
   }
 
   async onunload(): Promise<void> {
     await this.stopRealtime();
+    this.teardownSocket();
   }
 
   api(): DocmostApi {
@@ -163,6 +209,23 @@ export default class DocmostPlugin extends Plugin {
     this.settings.authToken = api.token;
     this._api = api;
     await this.saveSettings();
+    this.ensureSocket();
+  }
+
+  private ensureSocket(): DocmostSocket | null {
+    if (!this.settings.authToken || !this.settings.serverUrl) return null;
+    if (!this._socket) {
+      this._socket = new DocmostSocket(this.settings.serverUrl, this.settings.authToken);
+      this._socket.connect();
+      if (this._sync) this._sync.setSocket(this._socket);
+    }
+    return this._socket;
+  }
+
+  private teardownSocket(): void {
+    this._socket?.disconnect();
+    this._socket = null;
+    this._sync?.setSocket(null);
   }
 
   async pullSpace(spaceId: string, folder: string): Promise<number> {
@@ -173,8 +236,10 @@ export default class DocmostPlugin extends Plugin {
   private async ensureSync(): Promise<void> {
     if (!this.settings.authToken) throw new Error("Sign in to Docmost first");
     if (!this._sync) {
-      this._sync = new SyncEngine(this.app, this.api());
+      this._sync = new SyncEngine(this.app, this.api(), this.ensureSocket());
       await this._sync.load();
+    } else {
+      this._sync.setSocket(this.ensureSocket());
     }
   }
 
@@ -212,13 +277,35 @@ export default class DocmostPlugin extends Plugin {
       return;
     }
     await this.ensureSync();
-    const m = this._sync!.getMapping(file.path);
+    let m = this._sync!.getMapping(file.path);
     if (!m) {
-      console.log(LOG, "attachActive: no mapping for", file.path, "- realtime requires a mapped page");
-      new Notice("Docmost: this note is not mapped to a page. Push it first.");
-      this._activeSession = null;
-      this._activeFile = null;
-      return;
+      const s = this._sync!.spaceForFile(file.path, this.settings.spaces);
+      if (!s) {
+        console.log(LOG, "attachActive: not in any synced space folder:", file.path);
+        new Notice("Docmost: this note is not inside any synced space folder.");
+        this._activeSession = null;
+        this._activeFile = null;
+        return;
+      }
+      console.log(LOG, "attachActive: auto-creating remote page for", file.path, "in space", s.spaceName);
+      new Notice(`Docmost: creating remote page for "${file.basename}" in "${s.spaceName}"…`);
+      try {
+        await this._sync!.pushFile(file, s.spaceId);
+        m = this._sync!.getMapping(file.path);
+      } catch (e: any) {
+        console.error(LOG, "auto-create failed for", file.path, e);
+        new Notice(`Docmost: failed to create remote page — ${e.message ?? e}`);
+        this._activeSession = null;
+        this._activeFile = null;
+        return;
+      }
+      if (!m) {
+        console.error(LOG, "auto-create returned no mapping for", file.path);
+        this._activeSession = null;
+        this._activeFile = null;
+        return;
+      }
+      new Notice(`Docmost: created remote page for "${file.basename}"`);
     }
     console.log(
       LOG,
