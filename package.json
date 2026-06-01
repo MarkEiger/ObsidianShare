@@ -5,17 +5,25 @@
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "node esbuild.config.mjs production"
+    "build": "node esbuild.config.mjs production",
+    "test:features": "tsx tests/runner.ts"
   },
   "devDependencies": {
-    "@types/node": "^20.11.0",
+    "@types/node": "^20.19.41",
+    "@types/ws": "^8.18.1",
     "esbuild": "^0.21.5",
+    "http-proxy-agent": "^9.0.0",
+    "https-proxy-agent": "^9.0.0",
     "obsidian": "^1.5.7-1",
     "tslib": "^2.6.2",
-    "typescript": "^5.4.5"
+    "tsx": "^4.22.3",
+    "typescript": "^5.4.5",
+    "undici": "^7.26.0"
   },
   "dependencies": {
     "@hocuspocus/provider": "^2.13.5",
+    "fractional-indexing": "^3.2.0",
+    "socket.io-client": "^4.8.3",
     "ws": "^8.20.0",
     "yjs": "^13.6.18"
   }

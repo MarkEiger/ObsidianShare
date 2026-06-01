@@ -1,4 +1,4 @@
-const LOG = "[docmost-socket]";
+import { io, Socket } from "socket.io-client";
 
 export interface TreeNodeData {
   id: string;
@@ -14,146 +14,74 @@ export interface TreeNodeData {
   creatorId?: string;
 }
 
-function requireNode<T = unknown>(mod: string): T {
-  const r =
-    (typeof window !== "undefined" && (window as any).require) ||
-    (typeof (globalThis as any).require !== "undefined" && (globalThis as any).require) ||
-    null;
-  if (!r) throw new Error("Node 'require' not available in this environment");
-  return r(mod) as T;
+export interface IncomingWsEvent {
+  operation: string;
+  spaceId?: string;
+  entity?: string[];
+  id?: string;
+  pageId?: string;
+  payload?: any;
 }
 
 export class DocmostSocket {
-  private ws: any = null;
-  private opened = false;
-  private connected = false;
-  private url: string;
-  private cookie: string;
-  private queue: string[] = [];
-  private reconnectTimer: number | null = null;
+  private socket: Socket | null = null;
+  private serverUrl: string;
+  private token: string;
+  private onIncoming: ((event: IncomingWsEvent) => void) | null = null;
+  private onUnauthorized: (() => void) | null = null;
   private closed = false;
 
   constructor(serverUrl: string, token: string) {
-    const base = serverUrl.replace(/^http/i, "ws").replace(/\/+$/, "");
-    this.url = `${base}/socket.io/?EIO=4&transport=websocket`;
-    this.cookie = `authToken=${token}`;
+    this.serverUrl = serverUrl.replace(/\/+$/, "");
+    this.token = token;
   }
 
+  setOnIncoming(handler: (event: IncomingWsEvent) => void): void {
+    this.onIncoming = handler;
+  }
+  setOnUnauthorized(handler: () => void): void {
+    this.onUnauthorized = handler;
+  }
   isConnected(): boolean {
-    return this.connected;
+    return !!this.socket && this.socket.connected;
   }
 
   connect(): void {
-    if (this.ws || this.closed) return;
-    let WSCtor: any;
-    try {
-      WSCtor = requireNode<any>("ws");
-    } catch (e) {
-      console.error(LOG, "cannot load 'ws' module:", e);
-      return;
-    }
-    console.log(LOG, "connecting to", this.url);
-    let ws: any;
-    try {
-      ws = new WSCtor(this.url, { headers: { Cookie: this.cookie } });
-    } catch (e) {
-      console.error(LOG, "ws constructor failed", e);
-      this.scheduleReconnect();
-      return;
-    }
-    this.ws = ws;
-
-    ws.on("open", () => console.log(LOG, "transport open"));
-    ws.on("message", (data: any) =>
-      this.onMessage(typeof data === "string" ? data : data.toString()),
-    );
-    ws.on("close", (code: number, reason: any) => {
-      console.log(LOG, "ws close", code, reason?.toString?.());
-      this.opened = false;
-      this.connected = false;
-      this.ws = null;
-      this.scheduleReconnect();
+    if (this.socket || this.closed) return;
+    this.socket = io(this.serverUrl, {
+      transports: ["websocket"],
+      withCredentials: true,
+      extraHeaders: { Cookie: `authToken=${this.token}` },
+      auth: { token: this.token },
+      reconnection: true,
+      reconnectionDelay: 1500,
+      reconnectionDelayMax: 10_000,
     });
-    ws.on("error", (err: any) => console.error(LOG, "ws error", err?.message ?? err));
+    this.socket.on("message", (data: IncomingWsEvent) => {
+      try {
+        this.onIncoming?.(data);
+      } catch {}
+    });
+    this.socket.on("Unauthorized", () => {
+      this.closed = true;
+      try { this.socket?.disconnect(); } catch {}
+      this.socket = null;
+      try { this.onUnauthorized?.(); } catch {}
+    });
   }
 
   disconnect(): void {
     this.closed = true;
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    try {
-      this.ws?.close();
-    } catch (e) {
-      console.warn(LOG, "close failed", e);
-    }
-    this.ws = null;
-    this.opened = false;
-    this.connected = false;
+    try { this.socket?.disconnect(); } catch {}
+    this.socket = null;
   }
 
-  private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer) return;
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      console.log(LOG, "reconnecting…");
-      this.connect();
-    }, 3000);
-  }
-
-  private onMessage(data: string): void {
-    if (!data) return;
-    const type = data[0];
-    const rest = data.substring(1);
-    if (type === "0") {
-      try {
-        const info = JSON.parse(rest);
-        this.opened = true;
-        console.log(LOG, "engine.io OPEN sid=", info.sid, "pingInterval=", info.pingInterval);
-        this.rawSend("40");
-      } catch (e) {
-        console.error(LOG, "OPEN parse failed", e);
-      }
-    } else if (type === "2") {
-      this.rawSend("3");
-    } else if (type === "4") {
-      const sub = rest[0];
-      if (sub === "0") {
-        this.connected = true;
-        console.log(LOG, "socket.io CONNECT ack; flushing queue size=", this.queue.length);
-        while (this.queue.length) this.rawSend(this.queue.shift()!);
-      } else if (sub === "4") {
-        console.error(LOG, "socket.io CONNECT_ERROR", rest.substring(1));
-      } else if (sub === "1") {
-        console.warn(LOG, "socket.io DISCONNECT", rest.substring(1));
-        this.connected = false;
-      }
-    }
-  }
-
-  private rawSend(frame: string): void {
-    if (!this.ws || this.ws.readyState !== 1) {
-      console.warn(LOG, "rawSend while not open; dropping", frame.substring(0, 40));
-      return;
-    }
-    try {
-      this.ws.send(frame);
-    } catch (e) {
-      console.error(LOG, "ws.send failed", e);
-    }
-  }
-
-  private emitFrame(event: string, payload: unknown): void {
-    const frame = `42${JSON.stringify([event, payload])}`;
-    if (!this.connected) {
-      console.log(LOG, "queue (not connected yet):", event);
-      this.queue.push(frame);
-      if (!this.ws) this.connect();
-      return;
-    }
-    console.log(LOG, "emit", event, JSON.stringify(payload).slice(0, 200));
-    this.rawSend(frame);
+  private emit(message: Record<string, unknown>): boolean {
+    if (!this.socket && !this.closed) this.connect();
+    const s = this.socket;
+    if (!s) return false;
+    s.emit("message", message);
+    return s.connected;
   }
 
   emitAddTreeNode(
@@ -161,8 +89,8 @@ export class DocmostSocket {
     parentId: string | null,
     data: TreeNodeData,
     index = 0,
-  ): void {
-    this.emitFrame("message", {
+  ): boolean {
+    return this.emit({
       operation: "addTreeNode",
       spaceId,
       payload: { parentId, index, data },
@@ -173,8 +101,8 @@ export class DocmostSocket {
     spaceId: string,
     pageId: string,
     payload: Record<string, unknown>,
-  ): void {
-    this.emitFrame("message", {
+  ): boolean {
+    return this.emit({
       operation: "updateOne",
       spaceId,
       entity: ["pages"],
@@ -183,8 +111,8 @@ export class DocmostSocket {
     });
   }
 
-  emitDeleteTreeNode(spaceId: string, node: TreeNodeData): void {
-    this.emitFrame("message", {
+  emitDeleteTreeNode(spaceId: string, node: TreeNodeData): boolean {
+    return this.emit({
       operation: "deleteTreeNode",
       spaceId,
       payload: { node },
@@ -199,8 +127,8 @@ export class DocmostSocket {
     index: number,
     position: string,
     pageData: Record<string, unknown>,
-  ): void {
-    this.emitFrame("message", {
+  ): boolean {
+    return this.emit({
       operation: "moveTreeNode",
       spaceId,
       payload: { id: pageId, parentId, oldParentId, index, position, pageData },

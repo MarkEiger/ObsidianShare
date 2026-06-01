@@ -1,0 +1,2 @@
+to update over web socket that a file title has been changed:
+42["message",{"operation":"updateOne","spaceId":"019e1840-47c6-7fae-a599-4f29e34f645a","entity":["pages"],"id":"019e1e5d-7960-75f4-a052-cc782e23face","payload":{"title":"asd334567","slugId":"3Zib4tnH9c","parentPageId":null,"icon":null}}]

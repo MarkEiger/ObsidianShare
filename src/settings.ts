@@ -153,6 +153,21 @@ export class DocmostSettingsTab extends PluginSettingTab {
           else await this.plugin.stopRealtime();
         }),
       );
+
+    containerEl.createEl("h3", { text: "Debug" });
+
+    new Setting(containerEl)
+      .setName("Test socket.io emit")
+      .setDesc("Appends 'a' to the active note, pushes via REST, then emits an updateOne over /socket.io.")
+      .addButton((b) =>
+        b.setButtonText("Append 'a' + emit").onClick(async () => {
+          try {
+            await this.plugin.testSocketEmit();
+          } catch (e: any) {
+            new Notice(`Test failed: ${e.message ?? e}`);
+          }
+        }),
+      );
   }
 
   private renderSpaceRow(containerEl: HTMLElement, index: number): void {

@@ -53,7 +53,6 @@ export class DocmostApi {
     }
     const url = `${this.base()}${path}`;
     const payload = method === "POST" ? (body ?? {}) : body;
-    console.log(LOG, "→", method, url, payload ?? "");
     const params: RequestUrlParam = {
       url,
       method,
@@ -62,9 +61,7 @@ export class DocmostApi {
       throw: false,
     };
     const res = await requestUrl(params);
-    console.log(LOG, "←", method, path, "status", res.status);
     if (res.status < 200 || res.status >= 300) {
-      console.error(LOG, "error body:", res.text);
       throw new Error(
         `Docmost ${method} ${path} -> ${res.status}: ${res.text?.slice(0, 200)}`,
       );
@@ -81,7 +78,6 @@ export class DocmostApi {
         const m = c.match(/authToken=([^;]+)/);
         if (m) {
           this.token = decodeURIComponent(m[1]);
-          console.log(LOG, "extracted authToken from cookie");
           break;
         }
       }
@@ -92,13 +88,28 @@ export class DocmostApi {
     } catch {
       parsed = res.text;
     }
-    console.log(LOG, "body keys:", parsed && typeof parsed === "object" ? Object.keys(parsed) : typeof parsed);
     return parsed as T;
   }
 
   async login(email: string, password: string): Promise<void> {
     await this.request("/auth/login", { email, password });
     if (!this.token) throw new Error("Login succeeded but no authToken cookie was returned");
+  }
+
+  async testCookieOnly(): Promise<{ ok: boolean; status: number; body: string }> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Cookie: `authToken=${this.token}`,
+    };
+    const res = await requestUrl({
+      url: `${this.base()}/users/me`,
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+      throw: false,
+    });
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, body: res.text?.slice(0, 300) ?? "" };
   }
 
   async collabToken(): Promise<string> {
@@ -112,7 +123,6 @@ export class DocmostApi {
       limit: 100,
     });
     const items = unwrapList<Space>(r);
-    console.log(LOG, "listSpaces:", items.length, "spaces");
     return items;
   }
 
@@ -128,11 +138,9 @@ export class DocmostApi {
       items.push(...batch);
       const meta = r?.meta ?? r?.data?.meta;
       const hasNext = meta?.hasNextPage ?? batch.length === limit;
-      console.log(LOG, "sidebarPages spaceId=", spaceId, "parent=", pageId ?? "(root)", "page=", page, "batch=", batch.length, "hasNext=", hasNext);
       if (!hasNext || batch.length === 0) break;
       page++;
       if (page > 50) {
-        console.warn(LOG, "sidebarPages stopping pagination at page 50");
         break;
       }
     }
@@ -142,7 +150,6 @@ export class DocmostApi {
   async getPageMarkdown(pageId: string): Promise<Page & { content: string }> {
     const r = await this.request<any>("/pages/info", { pageId, format: "markdown" });
     const page = unwrapItem<Page & { content?: string }>(r);
-    console.log(LOG, "getPageMarkdown id=", pageId, "title=", page?.title, "contentLen=", page?.content?.length ?? 0);
     return { ...page, content: typeof page.content === "string" ? page.content : "" } as Page & { content: string };
   }
 
@@ -164,6 +171,18 @@ export class DocmostApi {
 
   async updatePageTitle(pageId: string, title: string): Promise<Page> {
     const r = await this.request<any>("/pages/update", { pageId, title });
+    return unwrapItem<Page>(r);
+  }
+
+  async movePage(pageId: string, position: string, parentPageId: string | null): Promise<Page> {
+    const body: Record<string, unknown> = { pageId, position };
+    body.parentPageId = parentPageId;
+    const r = await this.request<any>("/pages/move", body);
+    return unwrapItem<Page>(r);
+  }
+
+  async movePageToSpace(pageId: string, spaceId: string): Promise<Page> {
+    const r = await this.request<any>("/pages/move-to-space", { pageId, spaceId });
     return unwrapItem<Page>(r);
   }
 

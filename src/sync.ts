@@ -1,4 +1,5 @@
 import { App, TFile, normalizePath, Notice } from "obsidian";
+import { generateKeyBetween } from "fractional-indexing";
 import { DocmostApi } from "./api";
 import { DocmostSocket, TreeNodeData } from "./socket";
 import { Mapping, PageMapping, Page, SpaceMapping } from "./types";
@@ -74,6 +75,43 @@ export class SyncEngine {
     return true;
   }
 
+  removeSubtreeMappings(rootPath: string): PageMapping[] {
+    const removed: PageMapping[] = [];
+    for (const key of Object.keys(this.mapping)) {
+      if (key === rootPath || key.startsWith(rootPath + "/")) {
+        removed.push(this.mapping[key]);
+        delete this.mapping[key];
+      }
+    }
+    return removed;
+  }
+
+  async computeEndPosition(spaceId: string, parentPageId: string | null): Promise<string> {
+    try {
+      const siblings = await this.api.sidebarPages(spaceId, parentPageId ?? undefined);
+      let last: string | null = null;
+      for (const s of siblings) {
+        const pos = (s as any).position as string | undefined;
+        if (typeof pos === "string" && (last == null || pos > last)) last = pos;
+      }
+      let key = generateKeyBetween(last, null);
+      if (key.length < 5) key = key + "0".repeat(5 - key.length);
+      if (key.length > 12) key = key.slice(0, 12);
+      return key;
+    } catch (e) {
+      return "Zzzzz";
+    }
+  }
+
+  pageNodeFor(spaceId: string, pageId: string, title: string, parentPageId: string | null): TreeNodeData {
+    return this.treeNodeFromPage({
+      id: pageId,
+      title,
+      parentPageId,
+      spaceId,
+    } as any);
+  }
+
   findByPageId(pageId: string): { path: string; m: PageMapping } | undefined {
     for (const [path, m] of Object.entries(this.mapping)) {
       if (m.pageId === pageId) return { path, m };
@@ -89,7 +127,6 @@ export class SyncEngine {
   ): Promise<string> {
     const existing = this.getMapping(folderPath);
     if (existing) return existing.pageId;
-    console.log(LOG, "ensureFolderPage create", { folderPath, folderName, parentPageId });
     const p = await this.api.createPage({
       spaceId,
       title: folderName,
@@ -150,33 +187,26 @@ export class SyncEngine {
   }
 
   async pullSpace(spaceId: string, folder: string): Promise<number> {
-    console.log(LOG, "pullSpace start spaceId=", spaceId, "folder=", folder);
     const base = normalizePath(folder);
     await this.ensureDir(base);
-    console.log(LOG, "ensured base dir:", base);
 
     const root = await this.api.sidebarPages(spaceId);
-    console.log(LOG, "root pages:", root.length, root.map((p) => ({ id: p.id, title: p.title })));
     if (!root.length) new Notice("Docmost: space returned 0 root pages — check space ID");
 
     let count = 0;
     const walk = async (pages: Page[], parentDir: string, depth: number) => {
       for (const p of pages) {
         if (!p?.id) {
-          console.warn(LOG, "skipping page with no id:", p);
           continue;
         }
-        console.log(LOG, "  ".repeat(depth), "→ fetching", p.id, p.title);
         let full: Page & { content: string };
         try {
           full = await this.api.getPageMarkdown(p.id);
         } catch (e) {
-          console.error(LOG, "failed to fetch", p.id, e);
           continue;
         }
         const safeTitle = sanitize(full.title || p.title || "Untitled");
         const path = normalizePath(`${parentDir}/${safeTitle}.md`);
-        console.log(LOG, "  ".repeat(depth), "  writing", path, "len=", full.content.length);
         await this.writeMarkdown(path, full.content);
         this.setMapping(path, {
           pageId: p.id,
@@ -202,7 +232,6 @@ export class SyncEngine {
     };
     await walk(root, base, 0);
     await this.save();
-    console.log(LOG, "pullSpace done. wrote", count, "pages");
     return count;
   }
 
@@ -263,12 +292,24 @@ export class SyncEngine {
       const remoteHash = hash(remote.content || "");
       if (localHash !== m.lastSyncedHash && remoteHash !== m.lastSyncedHash) {
         new Notice(`Conflict (local wins): ${path}`);
-        await this.api.updatePageMarkdown(m.pageId, local, file.basename);
+        const updated = await this.api.updatePageMarkdown(m.pageId, local, file.basename);
         m.lastSyncedHash = localHash;
+        this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
+          title: file.basename,
+          slugId: (updated as any)?.slugId,
+          parentPageId: updated?.parentPageId ?? null,
+          icon: updated?.icon ?? null,
+        });
         pushed++;
       } else if (localHash !== m.lastSyncedHash) {
-        await this.api.updatePageMarkdown(m.pageId, local, file.basename);
+        const updated = await this.api.updatePageMarkdown(m.pageId, local, file.basename);
         m.lastSyncedHash = localHash;
+        this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
+          title: file.basename,
+          slugId: (updated as any)?.slugId,
+          parentPageId: updated?.parentPageId ?? null,
+          icon: updated?.icon ?? null,
+        });
         pushed++;
       } else if (remoteHash !== m.lastSyncedHash) {
         await this.app.vault.modify(file, remote.content || "");
@@ -312,7 +353,6 @@ export class SyncEngine {
     if (existing) {
       const s = spaces.find((x) => x.spaceId === existing.spaceId);
       if (s) {
-        console.log(LOG, "spaceForFile via existing mapping:", path, "→", s.spaceName);
         return s;
       }
     }
@@ -330,7 +370,6 @@ export class SyncEngine {
         if (!best || norm.length > normalizePath(best.folder).length) best = s;
       }
     }
-    console.log(LOG, "spaceForFile resolve", { path, considered, picked: best?.spaceName ?? null });
     return best;
   }
 
@@ -351,7 +390,6 @@ export class SyncEngine {
         await this.app.vault.create(path, content);
       }
     } catch (e) {
-      console.error(LOG, "writeMarkdown failed for", path, e);
       await this.app.vault.adapter.write(path, content);
     }
   }

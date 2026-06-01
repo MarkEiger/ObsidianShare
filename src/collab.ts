@@ -23,12 +23,10 @@ export class CollabClient {
     private collabUrl: string,
     private getToken: () => Promise<string>,
   ) {
-    console.log(LOG, "CollabClient created url=", collabUrl);
   }
 
   private async ensureSocket(): Promise<HocuspocusProviderWebsocket> {
     if (!this.socket) {
-      console.log(LOG, "creating websocket to", this.collabUrl);
       this.socket = new HocuspocusProviderWebsocket({ url: this.collabUrl });
     }
     return this.socket;
@@ -37,12 +35,10 @@ export class CollabClient {
   async open(pageId: string, events: CollabSessionEvents): Promise<CollabSession> {
     const existing = this.sessions.get(pageId);
     if (existing) {
-      console.log(LOG, "reusing session for", pageId);
       return existing;
     }
     const socket = await this.ensureSocket();
     const token = await this.getToken();
-    console.log(LOG, "opening session pageId=", pageId, "tokenLen=", token.length);
     const session = new CollabSession(pageId, socket, token, events, () =>
       this.sessions.delete(pageId),
     );
@@ -55,7 +51,6 @@ export class CollabClient {
   }
 
   async closeAll(): Promise<void> {
-    console.log(LOG, "closeAll, count=", this.sessions.size);
     for (const s of [...this.sessions.values()]) s.close();
     this.sessions.clear();
     this.socket?.destroy();
@@ -81,7 +76,6 @@ export class CollabSession {
     private onClose: () => void,
   ) {
     this.documentName = `page.${pageId}`;
-    console.log(LOG, "CollabSession ctor pageId=", pageId, "documentName=", this.documentName);
     this.doc = new Y.Doc();
     this.fragment = this.doc.getXmlFragment(FIELD);
 
@@ -94,7 +88,6 @@ export class CollabSession {
       document: this.doc,
       token,
       onStatus: ({ status }) => {
-        console.log(LOG, pageId, "status=", status);
         const map: Record<WebSocketStatus | string, CollabStatus> = {
           connected: "connected",
           connecting: "connecting",
@@ -103,32 +96,17 @@ export class CollabSession {
         try {
           events.onStatus(map[status] ?? "disconnected");
         } catch (e) {
-          console.error(LOG, pageId, "onStatus handler threw", e);
         }
       },
       onSynced: ({ state }) => {
         this.synced = true;
         const md = fragmentToMarkdown(this.fragment);
-        console.log(
-          LOG,
-          pageId,
-          "onSynced state=",
-          state,
-          "fragLen=",
-          this.fragment.length,
-          "mdLen=",
-          md.length,
-          "preview=",
-          md.slice(0, 80),
-        );
         if (this.pendingSeed !== null) {
           const seed = this.pendingSeed;
           this.pendingSeed = null;
           if (md.length === 0 && seed.length > 0) {
-            console.log(LOG, pageId, "applying pendingSeed len=", seed.length);
             this.setMarkdown(seed);
           } else {
-            console.log(LOG, pageId, "pendingSeed dropped (remote has content)");
             this.events.onRemoteMarkdown(md);
             this.lastEmittedMd = md;
           }
@@ -137,14 +115,12 @@ export class CollabSession {
           this.lastEmittedMd = md;
         }
       },
-      onAuthenticated: () => console.log(LOG, pageId, "authenticated"),
-      onAuthenticationFailed: (err) => {
-        console.error(LOG, pageId, "auth failed", err);
+      onAuthenticated: () => {},
+      onAuthenticationFailed: () => {
         events.onStatus("error");
       },
-      onClose: ({ event }) =>
-        console.log(LOG, pageId, "ws close", event?.code, event?.reason),
-      onDisconnect: () => console.log(LOG, pageId, "disconnect"),
+      onClose: () => {},
+      onDisconnect: () => {},
     });
 
     this.fragment.observeDeep(() => {
@@ -233,16 +209,13 @@ export class CollabSession {
 
   seedIfEmpty(md: string): void {
     if (!this.synced) {
-      console.log(LOG, this.pageId, "seedIfEmpty queued len=", md.length);
       this.pendingSeed = md;
       return;
     }
     const have = fragmentToMarkdown(this.fragment);
     if (have.length === 0 && md.length > 0) {
-      console.log(LOG, this.pageId, "seedIfEmpty applying immediately len=", md.length);
       this.setMarkdown(md);
     } else {
-      console.log(LOG, this.pageId, "seedIfEmpty skipped (have len=", have.length, ")");
     }
   }
 
@@ -251,7 +224,6 @@ export class CollabSession {
   }
 
   close(): void {
-    console.log(LOG, this.pageId, "session close");
     this.provider.destroy();
     this.doc.destroy();
     this.onClose();
