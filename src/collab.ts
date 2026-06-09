@@ -132,75 +132,80 @@ export class CollabSession {
     });
   }
 
+  // Block-level diff: find the run of leading/trailing blocks that are
+  // unchanged and replace only the middle, using real ProseMirror node
+  // types (heading/codeBlock/list/…). The old implementation flattened the
+  // WHOLE document into a single paragraph of raw markdown text, which
+  // destroyed structured pages on the Docmost side at the first keystroke.
   setMarkdown(md: string): void {
-    const t = this.ensureSinglePara();
-    const current = t.toString();
-    if (current === md) return;
-
+    const curBlocks = fragmentBlockMds(this.fragment);
+    const newBlocks = splitBlocks(md);
+    const max = Math.min(curBlocks.length, newBlocks.length);
     let i = 0;
-    const min = Math.min(current.length, md.length);
-    while (i < min && current.charCodeAt(i) === md.charCodeAt(i)) i++;
+    while (i < max && curBlocks[i] === newBlocks[i]) i++;
     let j = 0;
-    while (
-      j < current.length - i &&
-      j < md.length - i &&
-      current.charCodeAt(current.length - 1 - j) ===
-        md.charCodeAt(md.length - 1 - j)
-    )
-      j++;
-    const delLen = current.length - i - j;
-    const ins = md.substring(i, md.length - j);
-    if (delLen === 0 && ins.length === 0) return;
+    while (j < max - i && curBlocks[curBlocks.length - 1 - j] === newBlocks[newBlocks.length - 1 - j]) j++;
+    const delCount = curBlocks.length - i - j;
+    const insBlocks = newBlocks.slice(i, newBlocks.length - j);
+    if (delCount === 0 && insBlocks.length === 0) return;
 
     this.suppressEmit = true;
-    this.lastEmittedMd = md;
     try {
+      // Single plain paragraph edited in place → character-level diff into
+      // its XmlText, so concurrent edits to the same paragraph can merge.
+      if (delCount === 1 && insBlocks.length === 1) {
+        const child = this.fragment.get(i);
+        if (
+          child instanceof Y.XmlElement &&
+          child.nodeName === "paragraph" &&
+          child.length === 1 &&
+          child.get(0) instanceof Y.XmlText
+        ) {
+          const probe = markdownToNodes(insBlocks[0]);
+          if (probe.length === 1 && probe[0].nodeName === "paragraph") {
+            const t = child.get(0) as Y.XmlText;
+            this.charDiffInto(t, t.toString(), insBlocks[0]);
+            this.lastEmittedMd = fragmentToMarkdown(this.fragment);
+            return;
+          }
+        }
+      }
       this.doc.transact(() => {
-        if (delLen > 0) t.delete(i, delLen);
-        if (ins.length > 0) t.insert(i, ins);
+        if (delCount > 0) this.fragment.delete(i, delCount);
+        if (insBlocks.length > 0) {
+          this.fragment.insert(i, markdownToNodes(insBlocks.join("\n\n")));
+        }
+        // Tiptap documents always have at least one block node.
+        if (this.fragment.length === 0) {
+          const p = new Y.XmlElement("paragraph");
+          this.fragment.insert(0, [p]);
+        }
       });
+      this.lastEmittedMd = fragmentToMarkdown(this.fragment);
     } finally {
       this.suppressEmit = false;
     }
   }
 
-  private ensureSinglePara(): Y.XmlText {
-    let para: Y.XmlElement | null = null;
-    if (this.fragment.length === 0) {
-      this.doc.transact(() => {
-        const p = new Y.XmlElement("paragraph");
-        const t = new Y.XmlText();
-        p.insert(0, [t]);
-        this.fragment.insert(0, [p]);
-      });
-      para = this.fragment.get(0) as Y.XmlElement;
-    } else {
-      const first = this.fragment.get(0);
-      if (first instanceof Y.XmlElement && first.nodeName === "paragraph" && this.fragment.length === 1) {
-        para = first;
-      } else {
-        const flat = fragmentToMarkdown(this.fragment);
-        this.doc.transact(() => {
-          this.fragment.delete(0, this.fragment.length);
-          const p = new Y.XmlElement("paragraph");
-          const t = new Y.XmlText();
-          if (flat.length) t.insert(0, flat);
-          p.insert(0, [t]);
-          this.fragment.insert(0, [p]);
-        });
-        para = this.fragment.get(0) as Y.XmlElement;
-      }
-    }
-    let t = para!.get(0);
-    if (!(t instanceof Y.XmlText)) {
-      const fresh = new Y.XmlText();
-      this.doc.transact(() => {
-        if (para!.length > 0) para!.delete(0, para!.length);
-        para!.insert(0, [fresh]);
-      });
-      t = fresh;
-    }
-    return t as Y.XmlText;
+  private charDiffInto(t: Y.XmlText, current: string, next: string): void {
+    if (current === next) return;
+    let i = 0;
+    const min = Math.min(current.length, next.length);
+    while (i < min && current.charCodeAt(i) === next.charCodeAt(i)) i++;
+    let j = 0;
+    while (
+      j < current.length - i &&
+      j < next.length - i &&
+      current.charCodeAt(current.length - 1 - j) === next.charCodeAt(next.length - 1 - j)
+    )
+      j++;
+    const delLen = current.length - i - j;
+    const ins = next.substring(i, next.length - j);
+    if (delLen === 0 && ins.length === 0) return;
+    this.doc.transact(() => {
+      if (delLen > 0) t.delete(i, delLen);
+      if (ins.length > 0) t.insert(i, ins);
+    });
   }
 
   getMarkdown(): string {
@@ -243,40 +248,73 @@ function nodeText(node: Y.XmlElement | Y.XmlText | Y.XmlHook | Y.AbstractType<an
   return "";
 }
 
-export function fragmentToMarkdown(frag: Y.XmlFragment): string {
-  const blocks: string[] = [];
-  for (let i = 0; i < frag.length; i++) {
-    const child = frag.get(i) as any;
-    if (child instanceof Y.XmlElement) {
-      const attrs = child.getAttributes();
-      const text = nodeText(child);
-      switch (child.nodeName) {
-        case "heading": {
-          const lvl = Math.max(1, Math.min(6, Number(attrs.level ?? 1)));
-          blocks.push("#".repeat(lvl) + " " + text);
-          break;
-        }
-        case "codeBlock":
-          blocks.push("```" + (attrs.language ?? "") + "\n" + text + "\n```");
-          break;
-        case "blockquote":
-          blocks.push(text.split("\n").map((l) => "> " + l).join("\n"));
-          break;
-        case "bulletList":
-        case "orderedList":
-          blocks.push(listToMarkdown(child, child.nodeName === "orderedList"));
-          break;
-        case "horizontalRule":
-          blocks.push("---");
-          break;
-        default:
-          blocks.push(text);
+// Markdown for ONE top-level fragment child. fragmentToMarkdown and the
+// block-level differ in setMarkdown both build on this so their notions of
+// "a block" can never drift apart.
+function blockMd(child: any): string {
+  if (child instanceof Y.XmlElement) {
+    const attrs = child.getAttributes();
+    const text = nodeText(child);
+    switch (child.nodeName) {
+      case "heading": {
+        const lvl = Math.max(1, Math.min(6, Number(attrs.level ?? 1)));
+        return "#".repeat(lvl) + " " + text;
       }
-    } else if (child instanceof Y.XmlText) {
-      blocks.push(child.toString());
+      case "codeBlock":
+        return "```" + (attrs.language ?? "") + "\n" + text + "\n```";
+      case "blockquote":
+        return text.split("\n").map((l) => "> " + l).join("\n");
+      case "bulletList":
+      case "orderedList":
+        return listToMarkdown(child, child.nodeName === "orderedList");
+      case "horizontalRule":
+        return "---";
+      default:
+        return text;
     }
   }
-  return blocks.join("\n\n");
+  if (child instanceof Y.XmlText) return child.toString();
+  return "";
+}
+
+export function fragmentBlockMds(frag: Y.XmlFragment): string[] {
+  const blocks: string[] = [];
+  for (let i = 0; i < frag.length; i++) blocks.push(blockMd(frag.get(i) as any));
+  return blocks;
+}
+
+export function fragmentToMarkdown(frag: Y.XmlFragment): string {
+  return fragmentBlockMds(frag).join("\n\n");
+}
+
+// Split markdown into top-level blocks on blank lines — EXCEPT inside code
+// fences, where blank lines belong to the block. Used by markdownToNodes
+// and the setMarkdown differ so both sides agree on block boundaries.
+export function splitBlocks(md: string): string[] {
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: string[] = [];
+  let cur: string[] = [];
+  let inFence = false;
+  const flush = () => {
+    while (cur.length && cur[cur.length - 1].trim() === "") cur.pop();
+    if (cur.length && cur.join("\n").trim()) blocks.push(cur.join("\n"));
+    cur = [];
+  };
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) {
+      inFence = !inFence;
+      cur.push(line);
+      if (!inFence) flush();
+      continue;
+    }
+    if (!inFence && line.trim() === "") {
+      flush();
+      continue;
+    }
+    cur.push(line);
+  }
+  flush();
+  return blocks;
 }
 
 function listToMarkdown(list: Y.XmlElement, ordered: boolean): string {
@@ -294,7 +332,7 @@ function listToMarkdown(list: Y.XmlElement, ordered: boolean): string {
 }
 
 export function markdownToNodes(md: string): Y.XmlElement[] {
-  const blocks = md.replace(/\r\n?/g, "\n").split(/\n{2,}/);
+  const blocks = splitBlocks(md);
   const nodes: Y.XmlElement[] = [];
   for (const raw of blocks) {
     const block = raw.replace(/\n+$/, "");
@@ -339,6 +377,7 @@ export function markdownToNodes(md: string): Y.XmlElement[] {
     const isOrdered = lines.every((l) => /^\d+\.\s+/.test(l));
     if (isBullet || isOrdered) {
       const list = new Y.XmlElement(isOrdered ? "orderedList" : "bulletList");
+      const items: Y.XmlElement[] = [];
       for (const l of lines) {
         const t = l.replace(/^([-*]|\d+\.)\s+/, "");
         const item = new Y.XmlElement("listItem");
@@ -347,8 +386,9 @@ export function markdownToNodes(md: string): Y.XmlElement[] {
         text.insert(0, t);
         p.insert(0, [text]);
         item.insert(0, [p]);
-        list.insert(list.length, [item]);
+        items.push(item);
       }
+      list.insert(0, items);
       nodes.push(list);
       continue;
     }

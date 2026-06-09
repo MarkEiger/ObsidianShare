@@ -1,0 +1,28 @@
+// Runs every e2e suite against the live server from ../data.json.
+// Run: npm run test:e2e   (= npx tsx --tsconfig tests/tsconfig.json tests/e2e.ts)
+
+import { summary } from "./harness";
+
+async function main() {
+  const suites: Array<[string, () => Promise<{ run: () => Promise<void> }>]> = [
+    ["api", () => import("./e2e-api")],
+    ["socket", () => import("./e2e-socket")],
+    ["sync", () => import("./e2e-sync")],
+    ["remote", () => import("./e2e-remote")],
+    ["collab", () => import("./e2e-collab")],
+    ["loop", () => import("./e2e-loop")],
+  ];
+  for (const [name, load] of suites) {
+    try {
+      const mod = await load();
+      await mod.run();
+    } catch (e) {
+      console.error(`\nsuite "${name}" crashed:`, e);
+      process.exitCode = 1;
+    }
+  }
+  const code = summary();
+  setTimeout(() => process.exit(process.exitCode || code), 500);
+}
+
+main();

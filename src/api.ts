@@ -127,24 +127,34 @@ export class DocmostApi {
   }
 
   async sidebarPages(spaceId: string, pageId?: string): Promise<Page[]> {
+    // The server paginates this endpoint by CURSOR — a `page` number is
+    // accepted but ignored, so page-based looping returns the first slice
+    // forever. Follow meta.nextCursor instead.
     const items: Page[] = [];
     const limit = 100;
-    let page = 1;
+    let cursor: string | undefined;
+    let guard = 0;
     while (true) {
-      const body: Record<string, unknown> = { spaceId, page, limit };
+      const body: Record<string, unknown> = { spaceId, limit };
       if (pageId) body.pageId = pageId;
+      if (cursor) body.cursor = cursor;
       const r = await this.request<any>("/pages/sidebar-pages", body);
       const batch = unwrapList<Page>(r);
       items.push(...batch);
       const meta = r?.meta ?? r?.data?.meta;
-      const hasNext = meta?.hasNextPage ?? batch.length === limit;
-      if (!hasNext || batch.length === 0) break;
-      page++;
-      if (page > 50) {
-        break;
-      }
+      const next: string | undefined = meta?.nextCursor ?? undefined;
+      if (!meta?.hasNextPage || !next || next === cursor || batch.length === 0) break;
+      cursor = next;
+      if (++guard > 100) break;
     }
     return items;
+  }
+
+  // Most-recently-updated pages in a space — the cheap poll primitive
+  // (one request per space) behind SyncEngine.pollSpaces.
+  async recentPages(spaceId: string, limit = 50): Promise<Page[]> {
+    const r = await this.request<any>("/pages/recent", { spaceId, page: 1, limit });
+    return unwrapList<Page>(r);
   }
 
   async getPageMarkdown(pageId: string): Promise<Page & { content: string }> {

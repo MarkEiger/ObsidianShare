@@ -21,6 +21,16 @@ export default class DocmostPlugin extends Plugin {
   private _autoPushTimers = new Map<string, number>();
   private _suppressRemoteEcho = new Set<string>();
 
+  // Remote-applied folder operations ripple events to descendants whose
+  // paths were never individually suppressed — match by prefix.
+  private isSuppressed(path: string): boolean {
+    if (this._suppressRemoteEcho.has(path)) return true;
+    for (const p of this._suppressRemoteEcho) {
+      if (path.startsWith(p + "/")) return true;
+    }
+    return false;
+  }
+
   private scheduleAutoPush(file: TFile, delay = 600): void {
     const path = file.path;
     const prev = this._autoPushTimers.get(path);
@@ -47,11 +57,16 @@ export default class DocmostPlugin extends Plugin {
     }
     const content = await this.app.vault.cachedRead(file);
     if (m.lastSyncedHash === hash(content)) return;
-    const updated = await this.api().updatePageMarkdown(m.pageId, content, file.basename);
+    // pushTitleFor: never send the basename as title in idAsFilename mode —
+    // the basename is the page UUID and would rename the page for everyone.
+    const title = this._sync!.pushTitleFor(file);
+    const updated = await this.api().updatePageMarkdown(m.pageId, content, title);
     m.lastSyncedHash = hash(content);
+    m.remoteUpdatedAt = updated?.updatedAt ?? m.remoteUpdatedAt;
+    if (title !== undefined) m.title = title;
     await this._sync!.save();
     this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
-      title: file.basename,
+      title: title ?? m.title,
       slugId: (updated as any)?.slugId,
       parentPageId: updated?.parentPageId ?? null,
       icon: updated?.icon ?? null,
@@ -79,7 +94,7 @@ export default class DocmostPlugin extends Plugin {
     this._suppressRemoteEcho.add(file.path);
     await this.app.vault.modify(file, after);
     setTimeout(() => this._suppressRemoteEcho.delete(file.path), 1500);
-    const updated = await this.api().updatePageMarkdown(m.pageId, after, file.basename);
+    const updated = await this.api().updatePageMarkdown(m.pageId, after, this._sync!.pushTitleFor(file));
     m.lastSyncedHash = hash(after);
     await this._sync!.save();
 
@@ -194,6 +209,8 @@ export default class DocmostPlugin extends Plugin {
 
   async onload(): Promise<void> {
     await this.loadSettings();
+    this.applyDisplayAsA();
+    this.applyTitleOverlay();
     this.addSettingTab(new DocmostSettingsTab(this.app, this));
 
     this.addCommand({
@@ -332,6 +349,7 @@ export default class DocmostPlugin extends Plugin {
       this.app.vault.on("modify", (f) => {
         if (!(f instanceof TFile) || f.extension !== "md") return;
         if (this._suppressEditorSync) return;
+        if (this.isSuppressed(f.path)) return;
         if (f === this._activeFile && this._activeSession) {
           const view = this.app.workspace.getActiveViewOfType(MarkdownView);
           if (!(view && view.file && view.file.path === f.path)) {
@@ -355,7 +373,7 @@ export default class DocmostPlugin extends Plugin {
           this._seenPaths.delete(oldPath);
           this._seenPaths.add(f.path);
         }
-        if (this._suppressRemoteEcho.has(f.path)) {
+        if (this.isSuppressed(f.path) || this.isSuppressed(oldPath)) {
           return;
         }
         if (f instanceof TFile && f.extension === "md") {
@@ -369,7 +387,7 @@ export default class DocmostPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on("create", (f) => {
         if (!this._ready) return;
-        if (this._suppressRemoteEcho.has(f.path)) {
+        if (this.isSuppressed(f.path)) {
           this._seenPaths.add(f.path);
           return;
         }
@@ -392,7 +410,7 @@ export default class DocmostPlugin extends Plugin {
           window.clearTimeout(t);
           this._autoPushTimers.delete(f.path);
         }
-        if (this._suppressRemoteEcho.has(f.path)) {
+        if (this.isSuppressed(f.path)) {
           return;
         }
         if (f instanceof TFile && f.extension === "md") {
@@ -403,12 +421,52 @@ export default class DocmostPlugin extends Plugin {
       }),
     );
 
-    this.app.workspace.onLayoutReady(() => {
+    this.app.workspace.onLayoutReady(async () => {
       this.primeSeenPaths();
       this._ready = true;
-      if (this.settings.authToken) this.ensureSocket();
+      if (this.settings.authToken) {
+        this.ensureSocket();
+        // Load the mapping so the title overlay has data to work with —
+        // ensureSync is otherwise lazy and the overlay would render blank
+        // until the user happened to run a docmost command.
+        try { await this.ensureSync(); } catch {}
+        // Catch up on whatever changed remotely while Obsidian was closed.
+        this.enqueue("startup poll", () => this.pollRemote());
+      }
       if (this.settings.realtime) this.startRealtime();
+      this.refreshTitleOverlays();
+      this.startPolling();
     });
+  }
+
+  // ------- remote-change polling -------------------------------------
+  //
+  // Socket.io covers tree events and REST edits, but content typed into the
+  // Docmost editor flows over the Yjs channel and produces no socket event
+  // for non-open documents. Polling /pages/recent per enabled space is the
+  // safety net that makes "every remote change shows up" true.
+
+  private _pollTimer: number | null = null;
+
+  startPolling(): void {
+    if (this._pollTimer) {
+      window.clearInterval(this._pollTimer);
+      this._pollTimer = null;
+    }
+    const seconds = this.settings.pollSeconds;
+    if (!seconds || seconds <= 0) return;
+    this._pollTimer = window.setInterval(() => {
+      if (!this.settings.authToken) return;
+      this.enqueue("poll remote", () => this.pollRemote());
+    }, Math.max(5, seconds) * 1000);
+    this.registerInterval(this._pollTimer);
+  }
+
+  private async pollRemote(): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    const { updated, created } = await this._sync!.pollSpaces(this.settings.spaces);
+    if (updated || created) this.refreshTitleOverlays();
   }
 
   private primeSeenPaths(): void {
@@ -442,7 +500,7 @@ export default class DocmostPlugin extends Plugin {
     const newBase = file.path.split("/").pop() ?? file.path;
 
     if (isRipple) {
-      if (m && newSpace && oldBase !== newBase) {
+      if (m && newSpace && oldBase !== newBase && !this.settings.idAsFilename) {
         try {
           const updated = await this.api().updatePageTitle(m.pageId, file.basename);
           this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
@@ -492,7 +550,9 @@ export default class DocmostPlugin extends Plugin {
     }
 
     const newDir = DocmostPlugin.dirOf(file.path);
-    const renamed = oldBase !== newBase;
+    // In idAsFilename mode the basename is the page UUID — a disk rename
+    // must never be pushed as a title change.
+    const renamed = oldBase !== newBase && !this.settings.idAsFilename;
     const moved = oldDir !== newDir;
 
     try {
@@ -675,7 +735,8 @@ export default class DocmostPlugin extends Plugin {
 
     const oldDir = DocmostPlugin.dirOf(oldPath);
     const newDir = DocmostPlugin.dirOf(folder.path);
-    const renamed = oldPath.split("/").pop() !== folder.path.split("/").pop();
+    const renamed =
+      oldPath.split("/").pop() !== folder.path.split("/").pop() && !this.settings.idAsFilename;
     const moved = oldDir !== newDir;
     const oldParentStillExists =
       oldDir === "" || this.app.vault.getAbstractFileByPath(oldDir) instanceof TFolder;
@@ -735,6 +796,267 @@ export default class DocmostPlugin extends Plugin {
   async onunload(): Promise<void> {
     await this.stopRealtime();
     this.teardownSocket();
+    this._displayAsAStyle?.remove();
+    this._displayAsAStyle = null;
+    this.teardownTitleOverlay();
+  }
+
+  // ------- Title overlay (idAsFilename) -----------------------------
+  //
+  // When idAsFilename is on, the on-disk file is named {pageId}.md and we
+  // overlay the server-side title everywhere the user sees a name. The
+  // inline-title contenteditable is the only surface that's user-editable;
+  // we capture-phase blur it so Obsidian never sees a textContent change
+  // and never triggers a disk rename. The new title is sent to the server,
+  // and our refresh() updates the overlay text.
+
+  private _titleStyle: HTMLStyleElement | null = null;
+  private _titleObserver: MutationObserver | null = null;
+  private _titleWiredElements = new WeakSet<HTMLElement>();
+
+  applyTitleOverlay(): void {
+    this.teardownTitleOverlay();
+    if (!this.settings.idAsFilename) return;
+
+    const style = document.createElement("style");
+    style.textContent = `
+      .nav-file-title-content[data-docmost-title],
+      .workspace-tab-header-inner-title[data-docmost-title],
+      .inline-title[data-docmost-title]:not(.docmost-editing),
+      .view-header-title[data-docmost-title] {
+        color: transparent !important;
+        position: relative;
+      }
+      .nav-file-title-content[data-docmost-title]::before,
+      .workspace-tab-header-inner-title[data-docmost-title]::before,
+      .inline-title[data-docmost-title]:not(.docmost-editing)::before,
+      .view-header-title[data-docmost-title]::before {
+        content: attr(data-docmost-title);
+        position: absolute;
+        left: 0;
+        top: 0;
+        color: var(--text-normal);
+        white-space: pre;
+      }
+      /* Empty title → "Untitled" placeholder, half-transparent. */
+      .nav-file-title-content[data-docmost-empty]::before,
+      .workspace-tab-header-inner-title[data-docmost-empty]::before,
+      .inline-title[data-docmost-empty]:not(.docmost-editing)::before,
+      .view-header-title[data-docmost-empty]::before {
+        content: "Untitled";
+        opacity: 0.5;
+      }
+      /* While editing the inline title, the user types straight into an
+         empty contenteditable. Show "Untitled" as a CSS placeholder until
+         they type anything. */
+      .inline-title.docmost-editing:empty::before {
+        content: "Untitled";
+        opacity: 0.5;
+        color: var(--text-normal);
+        pointer-events: none;
+      }
+    `;
+    document.head.appendChild(style);
+    this._titleStyle = style;
+
+    const refresh = () => this.refreshTitleOverlays();
+
+    // React to anything that changes which file an element represents.
+    this.registerEvent(this.app.workspace.on("file-open", refresh));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", refresh));
+    this.registerEvent(this.app.workspace.on("layout-change", refresh));
+    this.registerEvent(this.app.vault.on("rename", refresh));
+    this.registerEvent(this.app.vault.on("create", refresh));
+
+    // The file explorer creates new .nav-file-title rows as the user
+    // scrolls or expands folders — a MutationObserver catches those.
+    const obs = new MutationObserver(refresh);
+    obs.observe(document.body, { childList: true, subtree: true });
+    this._titleObserver = obs;
+
+    refresh();
+  }
+
+  teardownTitleOverlay(): void {
+    this._titleStyle?.remove();
+    this._titleStyle = null;
+    this._titleObserver?.disconnect();
+    this._titleObserver = null;
+    document.querySelectorAll("[data-docmost-title], [data-docmost-empty]").forEach((el) => {
+      el.removeAttribute("data-docmost-title");
+      el.removeAttribute("data-docmost-empty");
+      (el as HTMLElement).classList.remove("docmost-editing");
+    });
+  }
+
+  // Stamp data-docmost-title / data-docmost-empty on every title surface.
+  // We only overlay files whose on-disk basename is literally the pageId —
+  // anything else (unmapped files, legacy title-named files that haven't
+  // been re-pulled yet) renders normally. Existing stamps are cleared in
+  // both fail-paths so toggling state mid-session doesn't leave ghosts.
+  private refreshTitleOverlays(): void {
+    if (!this._sync) return;
+    const stamp = (el: HTMLElement, filePath: string | undefined) => {
+      const clear = () => {
+        if (el.hasAttribute("data-docmost-title")) el.removeAttribute("data-docmost-title");
+        if (el.hasAttribute("data-docmost-empty")) el.removeAttribute("data-docmost-empty");
+      };
+      if (!filePath) return clear();
+      const m = this._sync!.getMapping(filePath);
+      if (!m) return clear();
+      const basename = filePath.split("/").pop()?.replace(/\.md$/, "") ?? "";
+      if (basename !== m.pageId) return clear();
+      const title = (m.title ?? "").trim();
+      const cur = el.getAttribute("data-docmost-title");
+      if (cur !== title) el.setAttribute("data-docmost-title", title);
+      if (title) el.removeAttribute("data-docmost-empty");
+      else el.setAttribute("data-docmost-empty", "1");
+      this.wireInlineTitleEdit(el);
+    };
+
+    document.querySelectorAll<HTMLElement>(".nav-file-title").forEach((nav) => {
+      const path = nav.getAttribute("data-path") ?? undefined;
+      const inner = nav.querySelector<HTMLElement>(".nav-file-title-content");
+      if (inner) stamp(inner, path);
+    });
+
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view as any;
+      const file = view?.file as TFile | undefined;
+      if (!file) return;
+      const tab = (leaf as any).tabHeaderEl?.querySelector(
+        ".workspace-tab-header-inner-title",
+      ) as HTMLElement | null;
+      if (tab) stamp(tab, file.path);
+      // .inline-title lives in view.containerEl in current Obsidian, but
+      // older builds had it under view.contentEl. Try both.
+      const root = (view?.containerEl ?? view?.contentEl) as HTMLElement | undefined;
+      const inline = root?.querySelector(".inline-title") as HTMLElement | null;
+      if (inline) stamp(inline, file.path);
+      const header = root?.querySelector(".view-header-title") as HTMLElement | null;
+      if (header) stamp(header, file.path);
+    });
+  }
+
+  // Capture blur/Enter on the inline title BEFORE Obsidian's own listener
+  // reads textContent. We restore the original basename so Obsidian sees
+  // no change (= no disk rename), then push the new title to the server.
+  private wireInlineTitleEdit(el: HTMLElement): void {
+    if (!el.classList.contains("inline-title")) return;
+    if (this._titleWiredElements.has(el)) return;
+    this._titleWiredElements.add(el);
+
+    // Walk all leaves and pick the one whose container actually owns this
+    // element. Don't use a fake property like `__obsidian_view`.
+    const findFile = (): TFile | null => {
+      let found: TFile | null = null;
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        if (found) return;
+        const view = leaf.view as any;
+        const file = view?.file as TFile | undefined;
+        const root = (view?.containerEl ?? view?.contentEl ?? (leaf as any).containerEl) as HTMLElement | undefined;
+        if (file instanceof TFile && root && root.contains(el)) found = file;
+      });
+      return found;
+    };
+
+    // Capture the editing context at focus time and reuse it on blur —
+    // re-finding the file on blur is fragile (view may have shifted).
+    let editFile: TFile | null = null;
+    let originalText = "";
+
+    el.addEventListener("focus", () => {
+      const file = findFile();
+      if (!file) return;
+      const m = this._sync?.getMapping(file.path);
+      if (!m) return;
+      if (file.basename !== m.pageId) return;
+      editFile = file;
+      originalText = file.basename;
+      el.classList.add("docmost-editing");
+      el.textContent = m.title ?? "";
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }, true);
+
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        el.blur();
+      }
+    }, true);
+
+    el.addEventListener("blur", async () => {
+      if (!el.classList.contains("docmost-editing")) return;
+      const newTitle = (el.textContent ?? "").trim();
+      const file = editFile;
+      editFile = null;
+      // Restore the underlying text so Obsidian's blur handler sees no
+      // change vs. the file's basename → no rename, no disk flicker.
+      el.textContent = originalText;
+      el.classList.remove("docmost-editing");
+      if (!file) return;
+      const m = this._sync?.getMapping(file.path);
+      if (!m) return;
+      if ((m.title ?? "") === newTitle) {
+        this.refreshTitleOverlays();
+        return;
+      }
+      m.title = newTitle;
+      await this._sync!.save();
+      this.refreshTitleOverlays();
+      try {
+        const updated = await this.api().updatePageTitle(m.pageId, newTitle);
+        this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
+          title: newTitle,
+          slugId: (updated as any)?.slugId,
+          parentPageId: updated?.parentPageId ?? null,
+          icon: updated?.icon ?? null,
+        });
+      } catch (err: any) {
+        new Notice(`Docmost: title update failed — ${err?.message ?? err}`);
+      }
+    }, true);
+  }
+
+  // Overlay "A" on every surface Obsidian shows a name on, without
+  // touching the on-disk filename. Pseudo-content layered over the
+  // (transparent) original keeps element width / click targets intact.
+  private _displayAsAStyle: HTMLStyleElement | null = null;
+  applyDisplayAsA(): void {
+    this._displayAsAStyle?.remove();
+    this._displayAsAStyle = null;
+    if (!this.settings.displayAsA) return;
+    const style = document.createElement("style");
+    style.textContent = `
+      .nav-file-title-content,
+      .nav-folder-title-content,
+      .workspace-tab-header-inner-title,
+      .inline-title,
+      .view-header-title {
+        position: relative;
+        color: transparent !important;
+      }
+      .nav-file-title-content::before,
+      .nav-folder-title-content::before,
+      .workspace-tab-header-inner-title::before,
+      .inline-title::before,
+      .view-header-title::before {
+        content: "A";
+        position: absolute;
+        left: 0;
+        top: 0;
+        color: var(--text-normal);
+        opacity: 0.5;
+      }
+    `;
+    document.head.appendChild(style);
+    this._displayAsAStyle = style;
   }
 
   api(): DocmostApi {
@@ -780,179 +1102,47 @@ export default class DocmostPlugin extends Plugin {
     return this._socket;
   }
 
+  // Thin dispatcher — all remote→local application lives in SyncEngine so
+  // it can be exercised by the node test harness. Content is re-fetched on
+  // updateOne/invalidate because the server emits those for REST edits.
   private async onRemoteSocketEvent(ev: import("./src/socket").IncomingWsEvent): Promise<void> {
     if (!this.settings.authToken) return;
     await this.ensureSync();
-
-    if (ev.operation === "updateOne" && Array.isArray(ev.entity) && ev.entity.includes("pages") && ev.id) {
-      await this.applyRemoteUpdateOne(ev.id, ev.payload ?? {});
-      return;
-    }
-    if (ev.operation === "addTreeNode" && ev.payload?.data?.id && ev.spaceId) {
-      await this.applyRemoteAdd(ev.spaceId, ev.payload);
-      return;
-    }
-    if (ev.operation === "deleteTreeNode" && ev.payload?.node?.id) {
-      await this.applyRemoteDelete(ev.payload.node.id);
-      return;
-    }
-    if (ev.operation === "moveTreeNode" && ev.payload?.id) {
-      await this.applyRemoteMove(
-        ev.payload.id,
-        ev.payload.parentId,
-        ev.payload.position ?? null,
-        ev.spaceId ?? null,
-      );
-      return;
-    }
-  }
-
-  private async applyRemoteAdd(
-    spaceId: string,
-    payload: { parentId: string | null; index?: number; data: any },
-  ): Promise<void> {
-    const space = this.settings.spaces.find((s) => s.spaceId === spaceId);
-    if (!space || !space.enabled) {
-      return;
-    }
-    const data = payload.data;
-    if (this._sync!.findByPageId(data.id)) {
-      return;
-    }
-    let parentPath: string;
-    if (!payload.parentId) {
-      parentPath = normalizePath(space.folder).replace(/\/+$/, "");
-    } else {
-      const parent = this._sync!.findByPageId(payload.parentId);
-      if (!parent) return;
-      parentPath = parent.path;
-    }
-
-    const rawName = data.name || data.title || "Untitled";
-    const safeName = String(rawName).replace(/[\\/:*?"<>|]/g, "-").trim() || "Untitled";
-    let newPath = `${parentPath}/${safeName}.md`;
-    let suffix = 1;
-    while (this.app.vault.getAbstractFileByPath(newPath)) {
-      newPath = `${parentPath}/${safeName} ${suffix}.md`;
-      suffix++;
-      if (suffix > 50) break;
-    }
-
-    let content = "";
     try {
-      const page = await this.api().getPageMarkdown(data.id);
-      content = page.content || "";
-    } catch (e: any) {
-    }
-
-    this._suppressRemoteEcho.add(newPath);
-    this._seenPaths.add(newPath);
-    try {
-      if (parentPath && !(this.app.vault.getAbstractFileByPath(parentPath) instanceof TFolder)) {
-        await this.app.vault.adapter.mkdir(parentPath);
+      if (ev.operation === "updateOne" && Array.isArray(ev.entity) && ev.entity.includes("pages") && ev.id) {
+        if (typeof ev.payload?.title === "string") {
+          await this._sync!.applyRemoteRename(ev.id, ev.payload.title);
+        }
+        if (!this.isActiveCollabPage(ev.id)) {
+          try { await this._sync!.applyRemoteContent(ev.id); } catch {}
+        }
+      } else if (ev.operation === "addTreeNode" && ev.payload?.data?.id && ev.spaceId) {
+        const created = await this._sync!.applyRemoteAdd(ev.spaceId, ev.payload);
+        if (created) {
+          const name = String(ev.payload.data.title ?? ev.payload.data.name ?? "Untitled");
+          new Notice(`Docmost: created local "${name}"`);
+        }
+      } else if (ev.operation === "deleteTreeNode" && ev.payload?.node?.id) {
+        await this._sync!.applyRemoteDelete(ev.payload.node.id);
+      } else if (ev.operation === "deleteOne" && Array.isArray(ev.entity) && ev.entity.includes("pages") && ev.id) {
+        await this._sync!.applyRemoteDelete(ev.id);
+      } else if (ev.operation === "moveTreeNode" && ev.payload?.id) {
+        await this._sync!.applyRemoteMove(ev.payload.id, ev.payload.parentId || null);
+      } else if (ev.operation === "invalidate" && Array.isArray(ev.entity) && ev.entity.includes("pages") && ev.id) {
+        if (!this.isActiveCollabPage(ev.id)) {
+          try { await this._sync!.applyRemoteContent(ev.id); } catch {}
+        }
       }
-      await this.app.vault.create(newPath, content);
-      this._sync!.setMapping(newPath, {
-        pageId: data.id,
-        spaceId,
-        lastSyncedHash: hash(content),
-      });
-      await this._sync!.save();
-      new Notice(`Docmost: created local "${safeName}"`);
-    } catch (e: any) {
     } finally {
-      setTimeout(() => this._suppressRemoteEcho.delete(newPath), 1500);
+      this.refreshTitleOverlays();
     }
   }
 
-  private async applyRemoteUpdateOne(pageId: string, payload: Record<string, unknown>): Promise<void> {
-    const newTitle = typeof payload.title === "string" ? (payload.title as string).trim() : null;
-    if (!newTitle) {
-      return;
-    }
-    const found = this._sync!.findByPageId(pageId);
-    if (!found) {
-      return;
-    }
-    const { path, m } = found;
-    const isFolder = !path.endsWith(".md");
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!file) {
-      return;
-    }
-    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-    const safe = newTitle.replace(/[\\/:*?"<>|]/g, "-").trim() || "Untitled";
-    const newPath = dir ? `${dir}/${safe}${isFolder ? "" : ".md"}` : `${safe}${isFolder ? "" : ".md"}`;
-    if (newPath === path) {
-      return;
-    }
-    this._suppressRemoteEcho.add(newPath);
-    this._sync!.renameMapping(path, newPath);
-    await this._sync!.save();
-    try {
-      await this.app.fileManager.renameFile(file, newPath);
-      new Notice(`Docmost: applied remote rename → "${safe}"`);
-    } catch (e: any) {
-      this._sync!.renameMapping(newPath, path);
-      await this._sync!.save();
-      new Notice(`Docmost: remote rename apply failed — ${e.message ?? e}`);
-    } finally {
-      setTimeout(() => this._suppressRemoteEcho.delete(newPath), 1500);
-    }
-    void m;
-  }
-
-  private async applyRemoteDelete(pageId: string): Promise<void> {
-    const found = this._sync!.findByPageId(pageId);
-    if (!found) return;
-    const { path } = found;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!file) {
-      this._sync!.removeMapping(path);
-      await this._sync!.save();
-      return;
-    }
-    this._suppressRemoteEcho.add(path);
-    this._sync!.removeMapping(path);
-    await this._sync!.save();
-    try {
-      await this.app.vault.trash(file, false);
-    } catch (e: any) {
-    } finally {
-      setTimeout(() => this._suppressRemoteEcho.delete(path), 1500);
-    }
-  }
-
-  private async applyRemoteMove(pageId: string, newParentId: string | null, _position: string | null, _spaceId: string | null): Promise<void> {
-    const found = this._sync!.findByPageId(pageId);
-    if (!found) return;
-    const { path } = found;
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!file) return;
-    const space = this.settings.spaces.find((s) => s.spaceId === found.m.spaceId);
-    if (!space) return;
-    let newParentPath = normalizePath(space.folder).replace(/\/+$/, "");
-    if (newParentId) {
-      const parent = this._sync!.findByPageId(newParentId);
-      if (!parent) {
-        return;
-      }
-      newParentPath = parent.path;
-    }
-    const base = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
-    const newPath = `${newParentPath}/${base}`.replace(/^\/+/, "");
-    if (newPath === path) return;
-    this._suppressRemoteEcho.add(newPath);
-    this._sync!.renameMapping(path, newPath);
-    await this._sync!.save();
-    try {
-      await this.app.fileManager.renameFile(file, newPath);
-    } catch (e: any) {
-      this._sync!.renameMapping(newPath, path);
-      await this._sync!.save();
-    } finally {
-      setTimeout(() => this._suppressRemoteEcho.delete(newPath), 1500);
-    }
+  // The active file's content is owned by the live Yjs session while one is
+  // open — REST-pulled content would fight the CRDT stream.
+  private isActiveCollabPage(pageId: string): boolean {
+    if (!this._activeSession || !this._activeFile) return false;
+    return this._sync?.getMapping(this._activeFile.path)?.pageId === pageId;
   }
 
   private teardownSocket(): void {
@@ -969,8 +1159,15 @@ export default class DocmostPlugin extends Plugin {
   private async ensureSync(): Promise<void> {
     if (!this.settings.authToken) throw new Error("Sign in to Docmost first");
     if (!this._sync) {
-      this._sync = new SyncEngine(this.app, this.api(), this.ensureSocket());
+      this._sync = new SyncEngine(this.app, this.api(), this.settings, this.ensureSocket());
+      this._sync.setSuppressEcho((path) => {
+        this._suppressRemoteEcho.add(path);
+        this._seenPaths.add(path);
+        setTimeout(() => this._suppressRemoteEcho.delete(path), 1500);
+      });
+      this._sync.setContentGuard((pageId) => this.isActiveCollabPage(pageId));
       await this._sync.load();
+      this.refreshTitleOverlays();
     } else {
       this._sync.setSocket(this.ensureSocket());
     }

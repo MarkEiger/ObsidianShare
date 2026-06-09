@@ -39,6 +39,7 @@ export class TestApi {
       headers["Cookie"] = `authToken=${this.token}`;
     }
     const url = `${this.base()}${path}`;
+    console.log(`[API] ${method} ${path} -> ${JSON.stringify(body)}`);
     const res = await fetch(url, {
       method,
       headers,
@@ -61,19 +62,22 @@ export class TestApi {
   }
 
   async sidebarPages(spaceId: string, pageId?: string): Promise<Array<{ id: string; title: string; parentPageId?: string | null }>> {
+    // Cursor-paginated server-side; `page` numbers are ignored.
     const out: any[] = [];
-    let page = 1;
+    let cursor: string | undefined;
+    let guard = 0;
     while (true) {
-      const body: Record<string, unknown> = { spaceId, page, limit: 100 };
+      const body: Record<string, unknown> = { spaceId, limit: 100 };
       if (pageId) body.pageId = pageId;
+      if (cursor) body.cursor = cursor;
       const r = await this.req<any>("/pages/sidebar-pages", body);
       const batch = unwrapList<any>(r);
       out.push(...batch);
       const meta = r?.meta ?? r?.data?.meta;
-      const hasNext = meta?.hasNextPage ?? batch.length === 100;
-      if (!hasNext || batch.length === 0) break;
-      page++;
-      if (page > 50) break;
+      const next: string | undefined = meta?.nextCursor ?? undefined;
+      if (!meta?.hasNextPage || !next || next === cursor || batch.length === 0) break;
+      cursor = next;
+      if (++guard > 100) break;
     }
     return out;
   }

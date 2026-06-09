@@ -1,23 +1,39 @@
-import { App, TFile, normalizePath, Notice } from "obsidian";
+import { App, TAbstractFile, TFile, TFolder, normalizePath, Notice } from "obsidian";
 import { generateKeyBetween } from "fractional-indexing";
 import { DocmostApi } from "./api";
 import { DocmostSocket, TreeNodeData } from "./socket";
-import { Mapping, PageMapping, Page, SpaceMapping } from "./types";
+import { DocmostSettings, Mapping, PageMapping, Page, SpaceMapping } from "./types";
 
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
 const LOG = "[docmost-sync]";
 
 export class SyncEngine {
   private mapping: Mapping = {};
+  private suppressEcho: ((path: string) => void) | null = null;
+  private contentGuard: ((pageId: string) => boolean) | null = null;
 
   constructor(
     private app: App,
     private api: DocmostApi,
+    private settings: DocmostSettings,
     private socket: DocmostSocket | null = null,
   ) {}
 
   setSocket(socket: DocmostSocket | null): void {
     this.socket = socket;
+  }
+
+  // main.ts wires this to its _suppressRemoteEcho set, so files the sweep
+  // deletes don't get re-pushed as user-initiated deletes by the vault
+  // "delete" handler (which would call api.deletePage on the server).
+  setSuppressEcho(fn: (path: string) => void): void {
+    this.suppressEcho = fn;
+  }
+
+  // main.ts plugs in "is this page owned by the live collab session" so
+  // pollSpaces never REST-overwrites a document the CRDT stream owns.
+  setContentGuard(fn: (pageId: string) => boolean): void {
+    this.contentGuard = fn;
   }
 
   private treeNodeFromPage(p: Page): TreeNodeData {
@@ -112,11 +128,309 @@ export class SyncEngine {
     } as any);
   }
 
-  findByPageId(pageId: string): { path: string; m: PageMapping } | undefined {
+  // A page with children maps to TWO local paths: "…/Title.md" and the
+  // sibling folder "…/Title". Every remote-event handler has to deal with
+  // both, so the order-dependent single-result lookup is not enough.
+  findAllByPageId(pageId: string): Array<{ path: string; m: PageMapping }> {
+    const out: Array<{ path: string; m: PageMapping }> = [];
     for (const [path, m] of Object.entries(this.mapping)) {
-      if (m.pageId === pageId) return { path, m };
+      if (m.pageId === pageId) out.push({ path, m });
     }
-    return undefined;
+    return out;
+  }
+
+  fileForPageId(pageId: string): { path: string; m: PageMapping } | undefined {
+    return this.findAllByPageId(pageId).find((e) => e.path.endsWith(".md"));
+  }
+
+  dirForPageId(pageId: string): { path: string; m: PageMapping } | undefined {
+    return this.findAllByPageId(pageId).find((e) => !e.path.endsWith(".md"));
+  }
+
+  findByPageId(pageId: string): { path: string; m: PageMapping } | undefined {
+    return this.fileForPageId(pageId) ?? this.dirForPageId(pageId);
+  }
+
+  // ---- remote → local application -----------------------------------------
+  //
+  // These are driven by incoming socket.io events and by pollSpaces(). All
+  // disk writes go through suppressEcho so main.ts's vault handlers don't
+  // bounce them back to the server.
+
+  private spaceFolderFor(spaceId: string): string | null {
+    const s = this.settings.spaces.find((x) => x.spaceId === spaceId && x.enabled);
+    if (!s) return null;
+    const f = normalizePath((s.folder ?? "").trim()).replace(/\/+$/, "");
+    return f || null;
+  }
+
+  // Resolve (creating if needed) the local FOLDER that children of `pageId`
+  // live in. If the page only exists as a file, a sibling folder is created;
+  // if the page isn't known locally at all, it is fetched and materialized
+  // under its own parent, recursively.
+  async ensureLocalDirForPage(pageId: string, spaceId: string, depth = 0): Promise<string | null> {
+    if (depth > 10) return null;
+    const dirE = this.dirForPageId(pageId);
+    if (dirE) {
+      await this.ensureDir(dirE.path);
+      return dirE.path;
+    }
+    const fileE = this.fileForPageId(pageId);
+    if (fileE) {
+      const dirPath = fileE.path.replace(/\.md$/, "");
+      this.suppressEcho?.(dirPath);
+      await this.ensureDir(dirPath);
+      this.setMapping(dirPath, { ...fileE.m });
+      return dirPath;
+    }
+    // Unknown page — materialize it (and its ancestors) locally.
+    const spaceFolder = this.spaceFolderFor(spaceId);
+    if (!spaceFolder) return null;
+    let page: Page & { content: string };
+    try {
+      page = await this.api.getPageMarkdown(pageId);
+    } catch {
+      return null;
+    }
+    let parentDir = spaceFolder;
+    if (page.parentPageId) {
+      const pd = await this.ensureLocalDirForPage(page.parentPageId, spaceId, depth + 1);
+      if (!pd) return null;
+      parentDir = pd;
+    }
+    const title = page.title || "";
+    const stem = this.settings.idAsFilename ? pageId : sanitize(title || "Untitled");
+    const filePath = normalizePath(`${parentDir}/${stem}.md`);
+    if (!this.app.vault.getAbstractFileByPath(filePath)) {
+      this.suppressEcho?.(filePath);
+      await this.writeMarkdown(filePath, page.content || "");
+    }
+    this.setMapping(filePath, {
+      pageId,
+      spaceId,
+      title,
+      remoteUpdatedAt: page.updatedAt,
+      lastSyncedHash: hash(page.content || ""),
+    });
+    const dirPath = normalizePath(`${parentDir}/${stem}`);
+    this.suppressEcho?.(dirPath);
+    await this.ensureDir(dirPath);
+    this.setMapping(dirPath, { pageId, spaceId, title });
+    return dirPath;
+  }
+
+  async applyRemoteAdd(
+    spaceId: string,
+    payload: { parentId?: string | null; data: any },
+  ): Promise<string | null> {
+    const data = payload?.data;
+    if (!data?.id) return null;
+    const spaceFolder = this.spaceFolderFor(spaceId);
+    if (!spaceFolder) return null;
+    if (this.findAllByPageId(data.id).length) return null;
+
+    let parentDir = spaceFolder;
+    if (payload.parentId) {
+      const pd = await this.ensureLocalDirForPage(payload.parentId, spaceId);
+      if (!pd) return null;
+      parentDir = pd;
+    }
+
+    const title = String(data.title ?? data.name ?? "");
+    const stem = this.settings.idAsFilename ? data.id : sanitize(title || "Untitled");
+    let newPath = normalizePath(`${parentDir}/${stem}.md`);
+    let suffix = 1;
+    while (this.app.vault.getAbstractFileByPath(newPath) && suffix <= 50) {
+      newPath = normalizePath(`${parentDir}/${stem} ${suffix}.md`);
+      suffix++;
+    }
+
+    let content = "";
+    let updatedAt: string | undefined;
+    try {
+      const page = await this.api.getPageMarkdown(data.id);
+      content = page.content || "";
+      updatedAt = page.updatedAt;
+    } catch {}
+
+    this.suppressEcho?.(newPath);
+    await this.writeMarkdown(newPath, content);
+    this.setMapping(newPath, {
+      pageId: data.id,
+      spaceId,
+      title,
+      remoteUpdatedAt: updatedAt,
+      lastSyncedHash: hash(content),
+    });
+    await this.save();
+    return newPath;
+  }
+
+  async applyRemoteRename(pageId: string, newTitle: string): Promise<boolean> {
+    const entries = this.findAllByPageId(pageId);
+    if (!entries.length) return false;
+    let changed = false;
+    for (const e of entries) {
+      if ((e.m.title ?? "") !== newTitle) {
+        e.m.title = newTitle;
+        changed = true;
+      }
+    }
+
+    if (!this.settings.idAsFilename) {
+      const safe = sanitize(newTitle || "Untitled");
+      // file first, then the sibling folder (they are siblings on disk;
+      // renaming one never moves the other)
+      const ordered = [this.fileForPageId(pageId), this.dirForPageId(pageId)];
+      for (const e of ordered) {
+        if (!e) continue;
+        const isFolder = !e.path.endsWith(".md");
+        const i = e.path.lastIndexOf("/");
+        const parent = i < 0 ? "" : e.path.slice(0, i);
+        const newPath = normalizePath((parent ? parent + "/" : "") + safe + (isFolder ? "" : ".md"));
+        if (newPath === e.path) continue;
+        if (this.app.vault.getAbstractFileByPath(newPath)) continue; // collision → keep old name
+        const af = this.app.vault.getAbstractFileByPath(e.path);
+        if (!af) continue;
+        this.suppressEcho?.(newPath);
+        if (isFolder) this.renameFolder(e.path, newPath);
+        else this.renameMapping(e.path, newPath);
+        try {
+          await this.app.fileManager.renameFile(af, newPath);
+          changed = true;
+        } catch {
+          // roll the mapping back if the disk rename failed
+          if (isFolder) this.renameFolder(newPath, e.path);
+          else this.renameMapping(newPath, e.path);
+        }
+      }
+    }
+    if (changed) await this.save();
+    return changed;
+  }
+
+  async applyRemoteDelete(pageId: string): Promise<boolean> {
+    const entries = this.findAllByPageId(pageId);
+    if (!entries.length) return false;
+    // folder last: trashing it removes children, whose mappings go with it
+    const ordered = [this.fileForPageId(pageId), this.dirForPageId(pageId)];
+    for (const e of ordered) {
+      if (!e) continue;
+      const af = this.app.vault.getAbstractFileByPath(e.path);
+      if (e.path.endsWith(".md")) this.removeMapping(e.path);
+      else this.removeSubtreeMappings(e.path);
+      if (af) {
+        this.suppressEcho?.(e.path);
+        try {
+          await this.app.vault.trash(af, false);
+        } catch {}
+      }
+    }
+    await this.save();
+    return true;
+  }
+
+  async applyRemoteMove(pageId: string, newParentId: string | null): Promise<boolean> {
+    const entries = this.findAllByPageId(pageId);
+    if (!entries.length) return false;
+    const spaceId = entries[0].m.spaceId;
+    let parentDir = this.spaceFolderFor(spaceId);
+    if (!parentDir) return false;
+    if (newParentId) {
+      const pd = await this.ensureLocalDirForPage(newParentId, spaceId);
+      if (!pd) return false;
+      parentDir = pd;
+    }
+    const ordered = [this.fileForPageId(pageId), this.dirForPageId(pageId)];
+    for (const e of ordered) {
+      if (!e) continue;
+      const isFolder = !e.path.endsWith(".md");
+      const base = e.path.split("/").pop() ?? e.path;
+      const newPath = normalizePath(`${parentDir}/${base}`);
+      if (newPath === e.path) continue;
+      if (this.app.vault.getAbstractFileByPath(newPath)) continue;
+      const af = this.app.vault.getAbstractFileByPath(e.path);
+      if (!af) continue;
+      this.suppressEcho?.(newPath);
+      if (isFolder) this.renameFolder(e.path, newPath);
+      else this.renameMapping(e.path, newPath);
+      try {
+        await this.app.fileManager.renameFile(af, newPath);
+      } catch {
+        if (isFolder) this.renameFolder(newPath, e.path);
+        else this.renameMapping(newPath, e.path);
+      }
+    }
+    await this.save();
+    return true;
+  }
+
+  // Pull the current remote markdown for a mapped page into its local file.
+  // Local-wins: if the local file has unsynced edits, leave it alone — the
+  // auto-push path will publish those edits instead.
+  async applyRemoteContent(pageId: string): Promise<"applied" | "unchanged" | "skipped-dirty" | "unmapped" | "guarded"> {
+    if (this.contentGuard?.(pageId)) return "guarded";
+    const found = this.fileForPageId(pageId);
+    if (!found) return "unmapped";
+    const { path, m } = found;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) return "unmapped";
+    const remote = await this.api.getPageMarkdown(pageId);
+    const remoteContent = remote.content || "";
+    const remoteHash = hash(remoteContent);
+    m.remoteUpdatedAt = remote.updatedAt;
+    if (typeof remote.title === "string") m.title = remote.title;
+    if (remoteHash === m.lastSyncedHash) {
+      await this.save();
+      return "unchanged";
+    }
+    const local = await this.app.vault.read(file);
+    if (hash(local) !== m.lastSyncedHash) {
+      await this.save();
+      return "skipped-dirty";
+    }
+    this.suppressEcho?.(path);
+    await this.app.vault.modify(file, remoteContent);
+    m.lastSyncedHash = remoteHash;
+    await this.save();
+    return "applied";
+  }
+
+  // One cheap request per enabled space (/pages/recent), then targeted
+  // content fetches for anything newer than what we have. This is the
+  // fallback that catches edits made through the Docmost editor (Yjs
+  // collab), which never produce socket.io tree events.
+  async pollSpaces(spaces: SpaceMapping[]): Promise<{ updated: number; created: number }> {
+    let updated = 0;
+    let created = 0;
+    for (const s of spaces) {
+      if (!s.enabled) continue;
+      let items: Page[];
+      try {
+        items = await this.api.recentPages(s.spaceId);
+      } catch {
+        continue;
+      }
+      for (const p of items) {
+        if (!p?.id) continue;
+        const entries = this.findAllByPageId(p.id);
+        if (!entries.length) {
+          const path = await this.applyRemoteAdd(s.spaceId, {
+            parentId: p.parentPageId ?? null,
+            data: p,
+          });
+          if (path) created++;
+          continue;
+        }
+        const m = entries[0].m;
+        // rename first so the content fetch lands in the renamed file
+        if (typeof p.title === "string") await this.applyRemoteRename(p.id, p.title);
+        if (p.updatedAt && m.remoteUpdatedAt && p.updatedAt <= m.remoteUpdatedAt) continue;
+        const r = await this.applyRemoteContent(p.id);
+        if (r === "applied") updated++;
+      }
+    }
+    return { updated, created };
   }
 
   async ensureFolderPage(
@@ -193,6 +507,10 @@ export class SyncEngine {
     const root = await this.api.sidebarPages(spaceId);
     if (!root.length) new Notice("Docmost: space returned 0 root pages — check space ID");
 
+    // Track every path the remote tree "owns" — anything else under `base`
+    // is a leftover from a previous pull (e.g. a page that's since been
+    // renamed) and gets swept after the walk.
+    const kept = new Set<string>([base]);
     let count = 0;
     const walk = async (pages: Page[], parentDir: string, depth: number) => {
       for (const p of pages) {
@@ -205,12 +523,19 @@ export class SyncEngine {
         } catch (e) {
           continue;
         }
-        const safeTitle = sanitize(full.title || p.title || "Untitled");
-        const path = normalizePath(`${parentDir}/${safeTitle}.md`);
+        const title = full.title || p.title || "";
+        // With idAsFilename on, the disk filename is the page id forever;
+        // the title only lives in the mapping and is rendered via overlay.
+        const stem = this.settings.idAsFilename
+          ? p.id
+          : sanitize(title || "Untitled");
+        const path = normalizePath(`${parentDir}/${stem}.md`);
+        kept.add(path);
         await this.writeMarkdown(path, full.content);
         this.setMapping(path, {
           pageId: p.id,
           spaceId,
+          title,
           remoteUpdatedAt: full.updatedAt,
           lastSyncedHash: hash(full.content),
         });
@@ -218,11 +543,13 @@ export class SyncEngine {
 
         const children = await this.api.sidebarPages(spaceId, p.id);
         if (children.length) {
-          const dir = normalizePath(`${parentDir}/${safeTitle}`);
+          const dir = normalizePath(`${parentDir}/${stem}`);
+          kept.add(dir);
           await this.ensureDir(dir);
           this.setMapping(dir, {
             pageId: p.id,
             spaceId,
+            title,
             remoteUpdatedAt: full.updatedAt,
             lastSyncedHash: hash(full.content),
           });
@@ -231,24 +558,65 @@ export class SyncEngine {
       }
     };
     await walk(root, base, 0);
+    await this.sweepStale(base, kept);
     await this.save();
     return count;
+  }
+
+  // Rebase the local space folder onto the remote tree by deleting any
+  // file or folder under `base` that the walk didn't produce. Order is
+  // leaves-first so folders only get removed once they're empty. Each
+  // delete is announced via suppressEcho so the vault "delete" handler in
+  // main.ts skips the usual REST + socket fan-out (we don't want to wipe
+  // pages on the server we just pulled from).
+  private async sweepStale(base: string, kept: Set<string>): Promise<void> {
+    const root = this.app.vault.getAbstractFileByPath(base);
+    if (!(root instanceof TFolder)) return;
+
+    const victims: TAbstractFile[] = [];
+    const collect = (node: TFolder) => {
+      for (const child of node.children) {
+        if (child instanceof TFolder) collect(child);
+        victims.push(child);
+      }
+    };
+    collect(root);
+
+    for (const f of victims) {
+      if (kept.has(f.path)) continue;
+      // A non-empty folder that survives this far has kept descendants
+      // inside it — leave it so vault.delete doesn't recurse into them.
+      if (f instanceof TFolder && f.children.length > 0) continue;
+      this.suppressEcho?.(f.path);
+      try { await this.app.vault.delete(f, true); } catch {}
+      this.removeMapping(f.path);
+    }
+  }
+
+  // The title a content push may send for an already-mapped file. With
+  // idAsFilename on, the on-disk basename is the page UUID — sending it
+  // would rename the page for everyone. undefined = leave title alone.
+  pushTitleFor(file: TFile): string | undefined {
+    return this.settings.idAsFilename ? undefined : file.basename;
   }
 
   async pushFile(file: TFile, spaceId: string, spaceFolder: string): Promise<void> {
     const content = await this.app.vault.read(file);
     const existing = this.getMapping(file.path);
-    const title = file.basename;
     if (existing) {
+      const title = this.pushTitleFor(file);
       const updated = await this.api.updatePageMarkdown(existing.pageId, content, title);
       existing.lastSyncedHash = hash(content);
+      existing.remoteUpdatedAt = updated?.updatedAt ?? existing.remoteUpdatedAt;
+      if (title !== undefined) existing.title = title;
       this.socket?.emitUpdateOne(spaceId, existing.pageId, {
-        title,
+        title: title ?? existing.title,
         slugId: (updated as any)?.slugId,
         parentPageId: updated?.parentPageId ?? null,
         icon: updated?.icon ?? null,
       });
     } else {
+      const title = file.basename;
       const parentPageId = await this.ensureAncestorPages(file.path, spaceFolder, spaceId);
       const p = await this.api.createPage({
         spaceId,
@@ -256,9 +624,27 @@ export class SyncEngine {
         parentPageId: parentPageId ?? undefined,
         content,
       });
-      this.setMapping(file.path, {
+      // With idAsFilename on, the on-disk file is always {pageId}.md.
+      // Rename the freshly-created local file using the id the server
+      // just handed back, then anchor the mapping on the new path.
+      let finalPath = file.path;
+      if (this.settings.idAsFilename) {
+        const dir = file.path.split("/").slice(0, -1).join("/");
+        finalPath = normalizePath((dir ? dir + "/" : "") + `${p.id}.md`);
+        if (finalPath !== file.path) {
+          this.suppressEcho?.(finalPath);
+          try {
+            await this.app.fileManager.renameFile(file, finalPath);
+          } catch {
+            finalPath = file.path;
+          }
+        }
+      }
+      this.setMapping(finalPath, {
         pageId: p.id,
         spaceId,
+        title,
+        remoteUpdatedAt: p.updatedAt,
         lastSyncedHash: hash(content),
       });
       this.socket?.emitAddTreeNode(spaceId, parentPageId, this.treeNodeFromPage(p));
@@ -292,28 +678,27 @@ export class SyncEngine {
       const remoteHash = hash(remote.content || "");
       if (localHash !== m.lastSyncedHash && remoteHash !== m.lastSyncedHash) {
         new Notice(`Conflict (local wins): ${path}`);
-        const updated = await this.api.updatePageMarkdown(m.pageId, local, file.basename);
+      }
+      if (localHash !== m.lastSyncedHash) {
+        const title = this.pushTitleFor(file);
+        const updated = await this.api.updatePageMarkdown(m.pageId, local, title);
         m.lastSyncedHash = localHash;
+        if (title !== undefined) m.title = title;
         this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
-          title: file.basename,
+          title: title ?? m.title,
           slugId: (updated as any)?.slugId,
           parentPageId: updated?.parentPageId ?? null,
           icon: updated?.icon ?? null,
         });
+        m.remoteUpdatedAt = updated?.updatedAt ?? remote.updatedAt;
         pushed++;
-      } else if (localHash !== m.lastSyncedHash) {
-        const updated = await this.api.updatePageMarkdown(m.pageId, local, file.basename);
-        m.lastSyncedHash = localHash;
-        this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
-          title: file.basename,
-          slugId: (updated as any)?.slugId,
-          parentPageId: updated?.parentPageId ?? null,
-          icon: updated?.icon ?? null,
-        });
-        pushed++;
-      } else if (remoteHash !== m.lastSyncedHash) {
+        continue;
+      }
+      if (remoteHash !== m.lastSyncedHash) {
+        this.suppressEcho?.(path);
         await this.app.vault.modify(file, remote.content || "");
         m.lastSyncedHash = remoteHash;
+        m.title = remote.title ?? m.title;
         pulled++;
       }
       m.remoteUpdatedAt = remote.updatedAt;
@@ -327,20 +712,7 @@ export class SyncEngine {
         .filter((f) => f.path === folder || f.path.startsWith(folder + "/"));
       for (const f of files) {
         if (this.getMapping(f.path)) continue;
-        const content = await this.app.vault.read(f);
-        const parentPageId = await this.ensureAncestorPages(f.path, s.folder, s.spaceId);
-        const p = await this.api.createPage({
-          spaceId: s.spaceId,
-          title: f.basename,
-          parentPageId: parentPageId ?? undefined,
-          content,
-        });
-        this.setMapping(f.path, {
-          pageId: p.id,
-          spaceId: s.spaceId,
-          lastSyncedHash: hash(content),
-        });
-        this.socket?.emitAddTreeNode(s.spaceId, parentPageId, this.treeNodeFromPage(p));
+        await this.pushFile(f, s.spaceId, s.folder);
         pushed++;
       }
     }

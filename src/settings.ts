@@ -154,6 +154,47 @@ export class DocmostSettingsTab extends PluginSettingTab {
         }),
       );
 
+    new Setting(containerEl)
+      .setName("Remote poll interval (seconds)")
+      .setDesc(
+        "How often to check enabled spaces for changes made by other users. Edits typed in the Docmost editor only reach Obsidian through this poll (or a live collab session). 0 disables polling.",
+      )
+      .addText((t) =>
+        t
+          .setPlaceholder("30")
+          .setValue(String(this.plugin.settings.pollSeconds ?? 30))
+          .onChange(async (v) => {
+            const n = parseInt(v.trim(), 10);
+            this.plugin.settings.pollSeconds = Number.isFinite(n) && n >= 0 ? n : 30;
+            await this.plugin.saveSettings();
+            this.plugin.startPolling();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName('Display all names as "A"')
+      .setDesc("Cosmetic only — files on disk keep their real names.")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.displayAsA).onChange(async (v) => {
+          this.plugin.settings.displayAsA = v;
+          await this.plugin.saveSettings();
+          this.plugin.applyDisplayAsA();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Use docmost page ID as filename")
+      .setDesc(
+        "Files on disk become {pageId}.md; the UI overlays the real title (or a faded 'Untitled' placeholder). Editing the inline title only updates the server title — the filename never changes.",
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.idAsFilename).onChange(async (v) => {
+          this.plugin.settings.idAsFilename = v;
+          await this.plugin.saveSettings();
+          this.plugin.applyTitleOverlay();
+        }),
+      );
+
     containerEl.createEl("h3", { text: "Debug" });
 
     new Setting(containerEl)

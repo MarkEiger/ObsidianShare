@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",
-    "test:features": "tsx tests/runner.ts"
+    "test:features": "tsx tests/runner.ts",
+    "test:e2e": "tsx --tsconfig tests/tsconfig.json tests/e2e.ts"
   },
   "devDependencies": {
     "@types/node": "^20.19.41",
@@ -24,6 +25,7 @@
     "@hocuspocus/provider": "^2.13.5",
     "fractional-indexing": "^3.2.0",
     "socket.io-client": "^4.8.3",
+    "websocket-ts": "^2.3.0",
     "ws": "^8.20.0",
     "yjs": "^13.6.18"
   }
