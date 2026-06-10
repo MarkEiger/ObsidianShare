@@ -1,9 +1,11 @@
 import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder, normalizePath } from "obsidian";
 import { io, Socket } from "socket.io-client";
 import { DocmostApi } from "./src/api";
-import { CollabClient, CollabSession, deriveCollabUrl } from "./src/collab";
+import { CollabClient, CollabSession, RemotePeer, deriveCollabUrl } from "./src/collab";
+import { caretNotifier, remoteCursorField, setRemoteCursors } from "./src/cursors";
 import { DocmostSocket } from "./src/socket";
 import { SyncEngine, hash } from "./src/sync";
+import { VaultOps } from "./src/vault-ops";
 import { DocmostSettingsTab } from "./src/settings";
 import { DEFAULT_SETTINGS, DocmostSettings } from "./src/types";
 export default class DocmostPlugin extends Plugin {
@@ -212,6 +214,10 @@ export default class DocmostPlugin extends Plugin {
     this.applyDisplayAsA();
     this.applyTitleOverlay();
     this.addSettingTab(new DocmostSettingsTab(this.app, this));
+    this.registerEditorExtension([
+      remoteCursorField,
+      caretNotifier((offset) => this.onLocalCaret(offset)),
+    ]);
 
     this.addCommand({
       id: "docmost-login",
@@ -430,8 +436,10 @@ export default class DocmostPlugin extends Plugin {
         // ensureSync is otherwise lazy and the overlay would render blank
         // until the user happened to run a docmost command.
         try { await this.ensureSync(); } catch {}
-        // Catch up on whatever changed remotely while Obsidian was closed.
-        this.enqueue("startup poll", () => this.pollRemote());
+        // Full resync: re-pull every enabled space so the vault exactly
+        // mirrors the server from the moment Obsidian opens (pullSpace
+        // rewrites every page and sweeps anything the server no longer has).
+        this.enqueue("startup resync", () => this.startupResync());
       }
       if (this.settings.realtime) this.startRealtime();
       this.refreshTitleOverlays();
@@ -469,6 +477,24 @@ export default class DocmostPlugin extends Plugin {
     if (updated || created) this.refreshTitleOverlays();
   }
 
+  private async startupResync(): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    const enabled = this.settings.spaces.filter((s) => s.enabled);
+    let total = 0;
+    for (const s of enabled) {
+      try {
+        total += await this._sync!.pullSpace(s.spaceId, s.folder);
+      } catch (e: any) {
+        new Notice(`Docmost: startup sync of "${s.spaceName}" failed — ${e?.message ?? e}`);
+      }
+    }
+    if (enabled.length) {
+      new Notice(`Docmost: synced ${total} page(s) from ${enabled.length} space(s)`);
+    }
+    this.refreshTitleOverlays();
+  }
+
   private primeSeenPaths(): void {
     this._seenPaths.clear();
     const walk = (af: TAbstractFile) => {
@@ -483,315 +509,72 @@ export default class DocmostPlugin extends Plugin {
     return i < 0 ? "" : p.slice(0, i);
   }
 
+  // ------- vault event handlers (delegated to src/vault-ops.ts) ------
+  //
+  // The real logic lives in VaultOps so the node test harness can drive it
+  // against a mock vault. These wrappers only guarantee auth + a loaded
+  // sync engine first.
+
+  private _ops: VaultOps | null = null;
+
+  private ops(): VaultOps {
+    if (!this._ops) {
+      this._ops = new VaultOps({
+        app: this.app,
+        settings: this.settings,
+        engine: this._sync!,
+        api: () => this.api(),
+        socket: () => this.ensureSocket(),
+        suppress: (path) => {
+          this._suppressRemoteEcho.add(path);
+          this._seenPaths.add(path);
+          setTimeout(() => this._suppressRemoteEcho.delete(path), 1500);
+        },
+        noteFileRenamed: (file, oldPath) => {
+          if (this._activeFile && this._activeFile.path === oldPath) this._activeFile = file as TFile;
+        },
+        refreshOverlays: () => this.refreshTitleOverlays(),
+      });
+    }
+    return this._ops;
+  }
+
   private async onVaultRename(file: TFile, oldPath: string): Promise<void> {
     if (!this.settings.authToken) return;
     await this.ensureSync();
-
-    this._sync!.renameMapping(oldPath, file.path);
-    if (this._activeFile && this._activeFile.path === oldPath) this._activeFile = file;
-
-    const m = this._sync!.getMapping(file.path);
-    const newSpace = this._sync!.spaceForFile(file.path, this.settings.spaces);
-    const oldDir = DocmostPlugin.dirOf(oldPath);
-    const oldParentStillExists =
-      oldDir === "" || this.app.vault.getAbstractFileByPath(oldDir) instanceof TFolder;
-    const isRipple = !!oldDir && !oldParentStillExists;
-    const oldBase = oldPath.split("/").pop() ?? oldPath;
-    const newBase = file.path.split("/").pop() ?? file.path;
-
-    if (isRipple) {
-      if (m && newSpace && oldBase !== newBase && !this.settings.idAsFilename) {
-        try {
-          const updated = await this.api().updatePageTitle(m.pageId, file.basename);
-          this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
-            title: file.basename,
-            slugId: (updated as any)?.slugId,
-            parentPageId: updated?.parentPageId ?? null,
-            icon: updated?.icon ?? null,
-          });
-        } catch (e: any) {
-        }
-      }
-      await this._sync!.save();
-      return;
-    }
-
-    if (!m) {
-      if (newSpace) {
-        try {
-          await this._sync!.pushFile(file, newSpace.spaceId, newSpace.folder);
-          new Notice(`Docmost: created remote page for "${file.basename}"`);
-        } catch (e: any) {
-          new Notice(`Docmost: push failed — ${e.message ?? e}`);
-        }
-      } else {
-      }
-      await this._sync!.save();
-      return;
-    }
-
-    if (!newSpace) {
-      this._sync!.removeMapping(file.path);
-      await this._sync!.save();
-      try {
-        await this.api().deletePage(m.pageId);
-        this.ensureSocket()?.emitDeleteTreeNode(m.spaceId, {
-          id: m.pageId,
-          spaceId: m.spaceId,
-          name: file.basename,
-        });
-        new Notice(`Docmost: trashed remote page "${file.basename}" (moved out of sync)`);
-      } catch (e: any) {
-        const msg = String(e?.message ?? e);
-        if (!/-> 404\b/.test(msg)) {
-        }
-      }
-      return;
-    }
-
-    const newDir = DocmostPlugin.dirOf(file.path);
-    // In idAsFilename mode the basename is the page UUID — a disk rename
-    // must never be pushed as a title change.
-    const renamed = oldBase !== newBase && !this.settings.idAsFilename;
-    const moved = oldDir !== newDir;
-
-    try {
-      if (moved) {
-        const newParentId = await this._sync!.ensureAncestorPages(
-          file.path,
-          newSpace.folder,
-          newSpace.spaceId,
-        );
-        if (newSpace.spaceId !== m.spaceId) {
-          await this.api().movePageToSpace(m.pageId, newSpace.spaceId);
-          m.spaceId = newSpace.spaceId;
-        }
-        const position = await this._sync!.computeEndPosition(newSpace.spaceId, newParentId);
-        await this.api().movePage(m.pageId, position, newParentId);
-        this.ensureSocket()?.emitMoveTreeNode(
-          newSpace.spaceId,
-          m.pageId,
-          newParentId ?? "",
-          null,
-          0,
-          position,
-          { title: file.basename, parentPageId: newParentId },
-        );
-      }
-      if (renamed) {
-        const updated = await this.api().updatePageTitle(m.pageId, file.basename);
-        const sock = this.ensureSocket();
-        const sent = sock?.emitUpdateOne(m.spaceId, m.pageId, {
-          title: file.basename,
-          slugId: (updated as any)?.slugId,
-          parentPageId: updated?.parentPageId ?? null,
-          icon: updated?.icon ?? null,
-        }) ?? false;
-        if (sent) {
-          new Notice(`Docmost: renamed → "${file.basename}" (live over /socket.io)`);
-        } else if (sock) {
-          new Notice(`Docmost: renamed → "${file.basename}" (queued — /socket.io not connected yet)`);
-        } else {
-          new Notice(`Docmost: renamed → "${file.basename}" (no /socket.io connection)`);
-        }
-      }
-      await this._sync!.save();
-      if (moved || renamed) {
-        new Notice(`Docmost: ${moved && renamed ? "moved & renamed" : moved ? "moved" : "renamed"} → "${file.basename}"`);
-      }
-    } catch (e: any) {
-      new Notice(`Docmost: rename/move failed — ${e.message ?? e}`);
-    }
-  }
-
-  private async onVaultCreateFile(file: TFile): Promise<void> {
-    if (!this.settings.authToken) return;
-    await this.ensureSync();
-    if (this._sync!.getMapping(file.path)) {
-      return;
-    }
-    const s = this._sync!.spaceForFile(file.path, this.settings.spaces);
-    if (!s) {
-      return;
-    }
-    try {
-      await this._sync!.pushFile(file, s.spaceId, s.folder);
-      new Notice(`Docmost: created remote page for "${file.basename}"`);
-    } catch (e: any) {
-      new Notice(`Docmost: create failed — ${e.message ?? e}`);
-    }
-  }
-
-  private async onVaultDeleteFile(path: string): Promise<void> {
-    if (!this.settings.authToken) return;
-    await this.ensureSync();
-    const m = this._sync!.getMapping(path);
-    if (!m) {
-      return;
-    }
-    this._sync!.removeMapping(path);
-    await this._sync!.save();
-    const name = path.split("/").pop()?.replace(/\.md$/, "") ?? "";
-    try {
-      await this.api().deletePage(m.pageId);
-      this.ensureSocket()?.emitDeleteTreeNode(m.spaceId, {
-        id: m.pageId,
-        spaceId: m.spaceId,
-        name,
-      });
-    } catch (e: any) {
-      const msg = String(e?.message ?? e);
-      if (/-> 404\b/.test(msg) || /not found/i.test(msg)) {
-      } else {
-        new Notice(`Docmost: delete failed — ${msg}`);
-      }
-    }
-  }
-
-  private async onVaultDeleteFolder(path: string): Promise<void> {
-    if (!this.settings.authToken) return;
-    await this.ensureSync();
-    const top = this._sync!.getMapping(path);
-    const removed = this._sync!.removeSubtreeMappings(path);
-    if (removed.length === 0) {
-      return;
-    }
-    await this._sync!.save();
-    if (!top) {
-      return;
-    }
-    try {
-      await this.api().deletePage(top.pageId);
-      this.ensureSocket()?.emitDeleteTreeNode(top.spaceId, {
-        id: top.pageId,
-        spaceId: top.spaceId,
-        name: path.split("/").pop() ?? "",
-      });
-    } catch (e: any) {
-      const msg = String(e?.message ?? e);
-      if (/-> 404\b/.test(msg) || /not found/i.test(msg)) {
-      } else {
-        new Notice(`Docmost: folder delete failed — ${msg}`);
-      }
-    }
-  }
-
-  private async onVaultCreateFolder(folder: TFolder): Promise<void> {
-    if (!this.settings.authToken) return;
-    await this.ensureSync();
-    if (this._sync!.getMapping(folder.path)) {
-      return;
-    }
-    const s = this._sync!.spaceForFile(folder.path, this.settings.spaces);
-    if (!s) {
-      return;
-    }
-    try {
-      const parentPageId = await this._sync!.ensureAncestorPages(folder.path, s.folder, s.spaceId);
-      const id = await this._sync!.ensureFolderPage(folder.path, folder.name, s.spaceId, parentPageId);
-      await this._sync!.save();
-    } catch (e: any) {
-      new Notice(`Docmost: folder create failed — ${e.message ?? e}`);
-    }
+    await this.ops().onRenameFile(file, oldPath);
   }
 
   private async onVaultRenameFolder(folder: TFolder, oldPath: string): Promise<void> {
     if (!this.settings.authToken) return;
     await this.ensureSync();
-
-    const result = this._sync!.renameFolder(oldPath, folder.path);
-    await this._sync!.save();
-
-    const m = this._sync!.getMapping(folder.path);
-    const newSpace = this._sync!.spaceForFile(folder.path, this.settings.spaces);
-
-    if (!m) {
-      if (newSpace) {
-        try {
-          const parentPageId = await this._sync!.ensureAncestorPages(folder.path, newSpace.folder, newSpace.spaceId);
-          await this._sync!.ensureFolderPage(folder.path, folder.name, newSpace.spaceId, parentPageId);
-          await this._sync!.save();
-        } catch (e: any) {
-        }
-      } else {
-      }
-      return;
-    }
-
-    if (!newSpace) {
-      const removed = this._sync!.removeSubtreeMappings(folder.path);
-      await this._sync!.save();
-      try {
-        await this.api().deletePage(m.pageId);
-        this.ensureSocket()?.emitDeleteTreeNode(m.spaceId, {
-          id: m.pageId,
-          spaceId: m.spaceId,
-          name: folder.name,
-        });
-        new Notice(`Docmost: trashed folder "${folder.name}" (moved out; ${removed.length - 1} descendant mapping(s) cleared)`);
-      } catch {}
-      return;
-    }
-
-    const oldDir = DocmostPlugin.dirOf(oldPath);
-    const newDir = DocmostPlugin.dirOf(folder.path);
-    const renamed =
-      oldPath.split("/").pop() !== folder.path.split("/").pop() && !this.settings.idAsFilename;
-    const moved = oldDir !== newDir;
-    const oldParentStillExists =
-      oldDir === "" || this.app.vault.getAbstractFileByPath(oldDir) instanceof TFolder;
-    const isRipple = !!oldDir && !oldParentStillExists;
-
-    if (isRipple) {
-      try {
-        if (renamed) {
-          const updated = await this.api().updatePageTitle(m.pageId, folder.name);
-          this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
-            title: folder.name,
-            slugId: (updated as any)?.slugId,
-            parentPageId: updated?.parentPageId ?? null,
-            icon: updated?.icon ?? null,
-          });
-        }
-      } catch (e: any) {
-      }
-      return;
-    }
-
-    try {
-      if (moved && newSpace) {
-        const newParentId = await this._sync!.ensureAncestorPages(folder.path, newSpace.folder, newSpace.spaceId);
-        if (newSpace.spaceId !== m.spaceId) {
-          await this.api().movePageToSpace(m.pageId, newSpace.spaceId);
-          m.spaceId = newSpace.spaceId;
-        }
-        const position = await this._sync!.computeEndPosition(newSpace.spaceId, newParentId);
-        await this.api().movePage(m.pageId, position, newParentId);
-        this.ensureSocket()?.emitMoveTreeNode(
-          newSpace.spaceId,
-          m.pageId,
-          newParentId ?? "",
-          null,
-          0,
-          position,
-          { title: folder.name, parentPageId: newParentId },
-        );
-      }
-      if (renamed) {
-        const updated = await this.api().updatePageTitle(m.pageId, folder.name);
-        this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
-          title: folder.name,
-          slugId: (updated as any)?.slugId,
-          parentPageId: updated?.parentPageId ?? null,
-          icon: updated?.icon ?? null,
-        });
-      }
-      await this._sync!.save();
-      new Notice(`Docmost: folder ${moved && renamed ? "moved & renamed" : moved ? "moved" : "renamed"} → "${folder.name}"`);
-    } catch (e: any) {
-      new Notice(`Docmost: folder rename/move failed — ${e.message ?? e}`);
-    }
+    await this.ops().onRenameFolder(folder, oldPath);
   }
+
+  private async onVaultCreateFile(file: TFile): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    await this.ops().onCreateFile(file);
+  }
+
+  private async onVaultCreateFolder(folder: TFolder): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    await this.ops().onCreateFolder(folder);
+  }
+
+  private async onVaultDeleteFile(path: string): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    await this.ops().onDeleteFile(path);
+  }
+
+  private async onVaultDeleteFolder(path: string): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    await this.ops().onDeleteFolder(path);
+  }
+
 
   async onunload(): Promise<void> {
     await this.stopRealtime();
@@ -821,6 +604,7 @@ export default class DocmostPlugin extends Plugin {
     const style = document.createElement("style");
     style.textContent = `
       .nav-file-title-content[data-docmost-title],
+      .nav-folder-title-content[data-docmost-title],
       .workspace-tab-header-inner-title[data-docmost-title],
       .inline-title[data-docmost-title]:not(.docmost-editing),
       .view-header-title[data-docmost-title] {
@@ -828,6 +612,7 @@ export default class DocmostPlugin extends Plugin {
         position: relative;
       }
       .nav-file-title-content[data-docmost-title]::before,
+      .nav-folder-title-content[data-docmost-title]::before,
       .workspace-tab-header-inner-title[data-docmost-title]::before,
       .inline-title[data-docmost-title]:not(.docmost-editing)::before,
       .view-header-title[data-docmost-title]::before {
@@ -840,6 +625,7 @@ export default class DocmostPlugin extends Plugin {
       }
       /* Empty title → "Untitled" placeholder, half-transparent. */
       .nav-file-title-content[data-docmost-empty]::before,
+      .nav-folder-title-content[data-docmost-empty]::before,
       .workspace-tab-header-inner-title[data-docmost-empty]::before,
       .inline-title[data-docmost-empty]:not(.docmost-editing)::before,
       .view-header-title[data-docmost-empty]::before {
@@ -854,6 +640,21 @@ export default class DocmostPlugin extends Plugin {
         opacity: 0.5;
         color: var(--text-normal);
         pointer-events: none;
+      }
+      /* Explorer rename in progress: the element becomes contenteditable
+         and we pre-fill it with the live title — the overlay must get out
+         of the way or the user edits invisible text under a stale label. */
+      .nav-file-title-content[data-docmost-title][contenteditable="true"],
+      .nav-folder-title-content[data-docmost-title][contenteditable="true"],
+      .nav-file-title-content[data-docmost-empty][contenteditable="true"],
+      .nav-folder-title-content[data-docmost-empty][contenteditable="true"] {
+        color: var(--text-normal) !important;
+      }
+      .nav-file-title-content[data-docmost-title][contenteditable="true"]::before,
+      .nav-folder-title-content[data-docmost-title][contenteditable="true"]::before,
+      .nav-file-title-content[data-docmost-empty][contenteditable="true"]::before,
+      .nav-folder-title-content[data-docmost-empty][contenteditable="true"]::before {
+        content: none;
       }
     `;
     document.head.appendChild(style);
@@ -912,11 +713,20 @@ export default class DocmostPlugin extends Plugin {
       if (title) el.removeAttribute("data-docmost-empty");
       else el.setAttribute("data-docmost-empty", "1");
       this.wireInlineTitleEdit(el);
+      this.wireNavTitleEdit(el);
     };
 
     document.querySelectorAll<HTMLElement>(".nav-file-title").forEach((nav) => {
       const path = nav.getAttribute("data-path") ?? undefined;
       const inner = nav.querySelector<HTMLElement>(".nav-file-title-content");
+      if (inner) stamp(inner, path);
+    });
+
+    // Folders for pages with children are pulled as {pageId}/ — overlay
+    // their mapped title the same way as files.
+    document.querySelectorAll<HTMLElement>(".nav-folder-title").forEach((nav) => {
+      const path = nav.getAttribute("data-path") ?? undefined;
+      const inner = nav.querySelector<HTMLElement>(".nav-folder-title-content");
       if (inner) stamp(inner, path);
     });
 
@@ -936,6 +746,39 @@ export default class DocmostPlugin extends Plugin {
       const header = root?.querySelector(".view-header-title") as HTMLElement | null;
       if (header) stamp(header, file.path);
     });
+  }
+
+  // Explorer rename (right-click → Rename / F2): Obsidian flips the title
+  // element to contenteditable holding the RAW filename (the page UUID in
+  // id mode) while our overlay keeps painting the old title on top — the
+  // user would edit invisible UUID text at UUID width. On focus, swap the
+  // editable text for the live title so they edit the title directly; the
+  // resulting disk rename is treated as a retitle by VaultOps and the
+  // filename snaps back to {pageId}.
+  private _navWiredElements = new WeakSet<HTMLElement>();
+  private wireNavTitleEdit(el: HTMLElement): void {
+    if (
+      !el.classList.contains("nav-file-title-content") &&
+      !el.classList.contains("nav-folder-title-content")
+    )
+      return;
+    if (this._navWiredElements.has(el)) return;
+    this._navWiredElements.add(el);
+    el.addEventListener(
+      "focus",
+      () => {
+        if (el.getAttribute("contenteditable") !== "true") return;
+        const title = el.getAttribute("data-docmost-title");
+        if (title === null) return; // not an overlaid (id-named) entry
+        el.textContent = title;
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      },
+      true,
+    );
   }
 
   // Capture blur/Enter on the inline title BEFORE Obsidian's own listener
@@ -1190,6 +1033,7 @@ export default class DocmostPlugin extends Plugin {
   }
 
   async stopRealtime(): Promise<void> {
+    this.detachPresence();
     this._activeSession = null;
     this._activeFile = null;
     if (this._collab) {
@@ -1198,8 +1042,17 @@ export default class DocmostPlugin extends Plugin {
     }
   }
 
+  private detachPresence(): void {
+    this._peersUnsub?.();
+    this._peersUnsub = null;
+    try {
+      this._activeSession?.setLocalCursorAtMdOffset(null);
+    } catch {}
+  }
+
   private async attachActive(file: TFile | null): Promise<void> {
     if (!file || file.extension !== "md" || !this._collab) {
+      this.detachPresence();
       this._activeSession = null;
       this._activeFile = null;
       return;
@@ -1250,6 +1103,55 @@ export default class DocmostPlugin extends Plugin {
     this._activeSession = session;
     this._activeFile = file;
     session.seedIfEmpty(initialLocal);
+
+    // presence: tell others who we are, and render their carets here
+    session.setLocalUser(this.presenceName(), this.presenceColor());
+    this._peersUnsub?.();
+    this._peersUnsub = session.onPeers((peers) => this.renderRemoteCursors(peers));
+  }
+
+  // ------- presence (other users' cursors) ---------------------------
+
+  private _peersUnsub: (() => void) | null = null;
+  private _caretTimer: number | null = null;
+
+  private presenceName(): string {
+    const email = this.settings.email || "obsidian";
+    return email.split("@")[0] || "obsidian";
+  }
+
+  private presenceColor(): string {
+    const palette = ["#f783ac", "#74b816", "#1098ad", "#d6336c", "#fd7e14", "#7048e8", "#1971c2"];
+    let h = 0;
+    const s = this.presenceName();
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return palette[Math.abs(h) % palette.length];
+  }
+
+  // Local caret moved → publish to awareness (throttled; fires on every
+  // keystroke/selection change in any editor).
+  private onLocalCaret(offset: number): void {
+    if (!this._activeSession || !this._activeFile) return;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view || !view.file || view.file.path !== this._activeFile.path) return;
+    if (this._caretTimer) window.clearTimeout(this._caretTimer);
+    this._caretTimer = window.setTimeout(() => {
+      this._caretTimer = null;
+      this._activeSession?.setLocalCursorAtMdOffset(offset);
+    }, 150);
+  }
+
+  private renderRemoteCursors(peers: RemotePeer[]): void {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view || !view.file || !this._activeFile || view.file.path !== this._activeFile.path) return;
+    const cm = (view.editor as any)?.cm;
+    if (!cm?.dispatch) return;
+    const cursors = peers
+      .filter((p) => p.offset !== null)
+      .map((p) => ({ clientId: p.clientId, name: p.name, color: p.color, offset: p.offset! }));
+    try {
+      cm.dispatch({ effects: setRemoteCursors.of(cursors) });
+    } catch {}
   }
 
   private async pushLocalToCollab(file: TFile): Promise<void> {

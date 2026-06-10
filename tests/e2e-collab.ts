@@ -11,10 +11,13 @@ import { DocmostApi } from "../src/api";
 import {
   CollabClient,
   CollabSession,
+  RemotePeer,
   deriveCollabUrl,
   fragmentToMarkdown,
   markdownToNodes,
+  mdOffsetToYPosition,
   splitBlocks,
+  yPositionToMdOffset,
 } from "../src/collab";
 import { loadCfg, suite, test, assert, assertEq, createTestSpace, deleteTestSpace, eventually, sleep, summary } from "./harness";
 
@@ -69,6 +72,40 @@ export async function run(): Promise<void> {
       ["heading", "paragraph", "bulletList", "codeBlock", "blockquote", "horizontalRule", "paragraph"],
       "node types",
     );
+  });
+
+  suite("collab: cursor position mapping");
+
+  await test("md offset ↔ y position round-trips in paragraphs and headings", () => {
+    const doc = new Y.Doc();
+    const frag = doc.getXmlFragment("default");
+    doc.transact(() => frag.insert(0, markdownToNodes(SAMPLE)));
+    const md = fragmentToMarkdown(frag);
+    // a few interesting offsets: inside the heading text, inside "intro
+    // paragraph", inside the closing paragraph
+    for (const probe of [
+      md.indexOf("Title") + 2,
+      md.indexOf("intro paragraph") + 5,
+      md.indexOf("closing paragraph") + 8,
+      md.indexOf("const x") + 3,
+    ]) {
+      const pos = mdOffsetToYPosition(frag, probe);
+      assert(pos, `position resolved for offset ${probe}`);
+      const back = yPositionToMdOffset(frag, pos!.type, pos!.index);
+      assertEq(back, probe, `round trip at ${probe} (${JSON.stringify(md.slice(probe, probe + 8))})`);
+    }
+  });
+
+  await test("block-level positions degrade to block start, not null", () => {
+    const doc = new Y.Doc();
+    const frag = doc.getXmlFragment("default");
+    doc.transact(() => frag.insert(0, markdownToNodes(SAMPLE)));
+    const md = fragmentToMarkdown(frag);
+    // a position inside the bullet list maps to the list block's start
+    const pos = mdOffsetToYPosition(frag, md.indexOf("item two") + 3);
+    assert(pos, "list position resolved");
+    const back = yPositionToMdOffset(frag, pos!.type, pos!.index);
+    assertEq(back, md.indexOf("- item one"), "degrades to list block start");
   });
 
   suite("collab: live sessions");
@@ -152,6 +189,34 @@ export async function run(): Promise<void> {
       assert(p.content.includes("# Title"), "heading survived server serialization");
       assert(p.content.includes("- item one"), "list survived");
       assert(p.content.includes("const x = 1;"), "code survived");
+    });
+
+    await test("awareness: peer cursor is visible with name, color and md offset", async () => {
+      // give the doc fresh known content
+      const base = "first paragraph\n\nsecond paragraph here";
+      sessionA.setMarkdown(base);
+      await eventually(() => assertEq(sessionB.getMarkdown(), base, "B synced"));
+
+      let aSawPeers: RemotePeer[] = [];
+      const unsub = sessionA.onPeers((peers) => (aSawPeers = peers));
+      const want = base.indexOf("second paragraph") + 7;
+      sessionB.setLocalUser("Bob", "#1098ad");
+      sessionB.setLocalCursorAtMdOffset(want);
+      await eventually(() => {
+        const bob = aSawPeers.find((p) => p.name === "Bob");
+        assert(bob, `A sees Bob (peers: ${JSON.stringify(aSawPeers.map((p) => p.name))})`);
+        assertEq(bob!.color, "#1098ad", "color carried");
+        assertEq(bob!.offset, want, "cursor offset matches");
+      });
+
+      // clearing the cursor clears the offset but keeps presence
+      sessionB.setLocalCursorAtMdOffset(null);
+      await eventually(() => {
+        const bob = aSawPeers.find((p) => p.name === "Bob");
+        assert(bob, "Bob still present");
+        assertEq(bob!.offset, null, "offset cleared");
+      });
+      unsub();
     });
 
     await test("setMarkdown to empty leaves a single empty paragraph", async () => {

@@ -86,6 +86,7 @@ export class SyncEngine {
 
   renameMapping(oldPath: string, newPath: string): boolean {
     if (!this.mapping[oldPath]) return false;
+    if (oldPath === newPath) return true; // set-then-delete would drop the entry
     this.mapping[newPath] = this.mapping[oldPath];
     delete this.mapping[oldPath];
     return true;
@@ -365,6 +366,20 @@ export class SyncEngine {
     return true;
   }
 
+  // The pageId of the local folder a mapped page currently lives in —
+  // null at the space root, "unknown" if the page or its parent dir can't
+  // be resolved (caller should not act on "unknown").
+  localParentPageId(pageId: string): string | null | "unknown" {
+    const fileE = this.fileForPageId(pageId);
+    if (!fileE) return "unknown";
+    const i = fileE.path.lastIndexOf("/");
+    const parentDir = i < 0 ? "" : fileE.path.slice(0, i);
+    const spaceFolder = this.spaceFolderFor(fileE.m.spaceId);
+    if (spaceFolder !== null && parentDir === spaceFolder) return null;
+    const parentM = this.getMapping(parentDir);
+    return parentM ? parentM.pageId : "unknown";
+  }
+
   // Pull the current remote markdown for a mapped page into its local file.
   // Local-wins: if the local file has unsynced edits, leave it alone — the
   // auto-push path will publish those edits instead.
@@ -425,6 +440,15 @@ export class SyncEngine {
         const m = entries[0].m;
         // rename first so the content fetch lands in the renamed file
         if (typeof p.title === "string") await this.applyRemoteRename(p.id, p.title);
+        // reconcile location: /pages/recent carries the live parentPageId,
+        // and a REST/web move produces no socket event we can rely on
+        if (p.parentPageId !== undefined) {
+          const localParent = this.localParentPageId(p.id);
+          if (localParent !== "unknown" && localParent !== (p.parentPageId ?? null)) {
+            const moved = await this.applyRemoteMove(p.id, p.parentPageId ?? null);
+            if (moved) updated++;
+          }
+        }
         if (p.updatedAt && m.remoteUpdatedAt && p.updatedAt <= m.remoteUpdatedAt) continue;
         const r = await this.applyRemoteContent(p.id);
         if (r === "applied") updated++;
@@ -483,6 +507,7 @@ export class SyncEngine {
   }
 
   renameFolder(oldPath: string, newPath: string): { folderRekeyed: boolean; descendants: number } {
+    if (oldPath === newPath) return { folderRekeyed: !!this.mapping[oldPath], descendants: 0 };
     let folderRekeyed = false;
     if (this.mapping[oldPath]) {
       this.mapping[newPath] = this.mapping[oldPath];
@@ -526,10 +551,17 @@ export class SyncEngine {
         const title = full.title || p.title || "";
         // With idAsFilename on, the disk filename is the page id forever;
         // the title only lives in the mapping and is rendered via overlay.
-        const stem = this.settings.idAsFilename
+        const baseStem = this.settings.idAsFilename
           ? p.id
           : sanitize(title || "Untitled");
-        const path = normalizePath(`${parentDir}/${stem}.md`);
+        // Two sibling pages may share a title — suffix until the path is
+        // free, or the second one would silently overwrite the first.
+        let stem = baseStem;
+        let path = normalizePath(`${parentDir}/${stem}.md`);
+        for (let n = 1; kept.has(path) && n <= 50; n++) {
+          stem = `${baseStem} ${n}`;
+          path = normalizePath(`${parentDir}/${stem}.md`);
+        }
         kept.add(path);
         await this.writeMarkdown(path, full.content);
         this.setMapping(path, {
@@ -616,7 +648,13 @@ export class SyncEngine {
         icon: updated?.icon ?? null,
       });
     } else {
-      const title = file.basename;
+      // In idAsFilename mode an Obsidian default name ("Untitled", possibly
+      // "Untitled 1"…) is not a real title — create the page with an empty
+      // title like Docmost does, so the UI renders its faded placeholder.
+      const title =
+        this.settings.idAsFilename && /^Untitled(?: \d+)?$/.test(file.basename)
+          ? ""
+          : file.basename;
       const parentPageId = await this.ensureAncestorPages(file.path, spaceFolder, spaceId);
       const p = await this.api.createPage({
         spaceId,
@@ -728,6 +766,13 @@ export class SyncEngine {
         return s;
       }
     }
+    return this.spaceForPath(path, spaces);
+  }
+
+  // Pure path containment — no mapping shortcut. Rename/move handlers use
+  // this to decide whether a file LEFT its space folder (mapping-first
+  // resolution would claim it still belongs to the space it came from).
+  spaceForPath(path: string, spaces: SpaceMapping[]): SpaceMapping | undefined {
     const pathLc = path.toLowerCase();
     let best: SpaceMapping | undefined;
     const considered: Array<{ name: string; folder: string; norm: string; enabled: boolean; match: boolean }> = [];

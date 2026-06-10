@@ -12,6 +12,16 @@ export interface CollabSessionEvents {
   onStatus: (status: CollabStatus) => void;
 }
 
+// Another participant on the same page, as exposed by Hocuspocus awareness.
+// `offset` is a position into OUR markdown rendering of the doc (the same
+// text the Obsidian editor shows), or null when they have no cursor placed.
+export interface RemotePeer {
+  clientId: number;
+  name: string;
+  color: string;
+  offset: number | null;
+}
+
 const FIELD = "default";
 const LOG = "[docmost-collab]";
 
@@ -212,6 +222,81 @@ export class CollabSession {
     return fragmentToMarkdown(this.fragment);
   }
 
+  // ---- presence (cursors of other users) ---------------------------------
+  //
+  // Docmost's editor uses y-prosemirror's collaboration-cursor: each client
+  // publishes awareness fields `user` ({name, color}) and `cursor`
+  // ({anchor, head} as JSON-encoded Y.RelativePositions). We speak the same
+  // protocol so web users see us and we see them.
+
+  get awareness(): any {
+    return (this.provider as any).awareness;
+  }
+
+  setLocalUser(name: string, color: string): void {
+    try {
+      this.awareness?.setLocalStateField("user", { name, color });
+    } catch {}
+  }
+
+  // Publish our caret (an offset into our markdown text) to other clients.
+  setLocalCursorAtMdOffset(offset: number | null): void {
+    const aw = this.awareness;
+    if (!aw) return;
+    try {
+      if (offset === null) {
+        aw.setLocalStateField("cursor", null);
+        return;
+      }
+      const pos = mdOffsetToYPosition(this.fragment, offset);
+      if (!pos) {
+        aw.setLocalStateField("cursor", null);
+        return;
+      }
+      const rel = Y.createRelativePositionFromTypeIndex(pos.type, pos.index);
+      const relJson = Y.relativePositionToJSON(rel);
+      aw.setLocalStateField("cursor", { anchor: relJson, head: relJson });
+    } catch {}
+  }
+
+  // Subscribe to other participants' cursors. Returns an unsubscribe fn.
+  onPeers(cb: (peers: RemotePeer[]) => void): () => void {
+    const aw = this.awareness;
+    if (!aw) return () => {};
+    const emit = () => {
+      const peers: RemotePeer[] = [];
+      for (const [clientId, state] of aw.getStates()) {
+        if (clientId === aw.clientID) continue;
+        const user = (state as any)?.user;
+        const cursor = (state as any)?.cursor;
+        let offset: number | null = null;
+        if (cursor?.head) {
+          try {
+            const rel = Y.createRelativePositionFromJSON(cursor.head);
+            const abs = Y.createAbsolutePositionFromRelativePosition(rel, this.doc);
+            if (abs) offset = yPositionToMdOffset(this.fragment, abs.type, abs.index);
+          } catch {}
+        }
+        peers.push({
+          clientId,
+          name: String(user?.name ?? "user"),
+          color: String(user?.color ?? "#f783ac"),
+          offset,
+        });
+      }
+      try {
+        cb(peers);
+      } catch {}
+    };
+    aw.on("change", emit);
+    emit();
+    return () => {
+      try {
+        aw.off("change", emit);
+      } catch {}
+    };
+  }
+
   seedIfEmpty(md: string): void {
     if (!this.synced) {
       this.pendingSeed = md;
@@ -410,6 +495,144 @@ export function markdownToNodes(md: string): Y.XmlElement[] {
     nodes.push(p);
   }
   return nodes;
+}
+
+// ---- Yjs position ↔ markdown offset --------------------------------------
+//
+// Awareness cursors arrive as positions inside the Yjs doc (an XmlText +
+// character index). The Obsidian editor only knows markdown offsets, so we
+// translate using the same block model as fragmentToMarkdown/blockMd.
+// Paragraphs, headings, code blocks and blockquotes map exactly; lists and
+// anything else degrade to the block start.
+
+function blockStartOffset(blocks: string[], i: number): number {
+  let off = 0;
+  for (let k = 0; k < i; k++) off += blocks[k].length + 2; // "\n\n" separators
+  return off;
+}
+
+export function yPositionToMdOffset(frag: Y.XmlFragment, type: any, index: number): number | null {
+  const blocks = fragmentBlockMds(frag);
+  if (type === frag) {
+    const i = Math.max(0, Math.min(index, blocks.length));
+    if (i >= blocks.length) {
+      return blocks.length ? blockStartOffset(blocks, blocks.length) - 2 : 0;
+    }
+    return blockStartOffset(blocks, i);
+  }
+  // climb to the top-level fragment child that contains `type`
+  let node: any = type;
+  while (node && node.parent && node.parent !== frag) node = node.parent;
+  if (!node || node.parent !== frag) return null;
+  let childIdx = -1;
+  for (let i = 0; i < frag.length; i++) {
+    if (frag.get(i) === node) {
+      childIdx = i;
+      break;
+    }
+  }
+  if (childIdx < 0) return null;
+  const start = blockStartOffset(blocks, childIdx);
+
+  // character index within the concatenated text of the block
+  let textIndex = index;
+  if (type instanceof Y.XmlText && type !== node) {
+    let acc = 0;
+    let found = false;
+    const walk = (n: any): void => {
+      if (found) return;
+      if (n instanceof Y.XmlText) {
+        if (n === type) {
+          found = true;
+          return;
+        }
+        acc += n.toString().length;
+        return;
+      }
+      if (n instanceof Y.XmlElement) for (let i = 0; i < n.length; i++) walk(n.get(i));
+    };
+    walk(node);
+    textIndex = (found ? acc : 0) + index;
+  }
+
+  if (!(node instanceof Y.XmlElement)) return start + textIndex;
+  switch (node.nodeName) {
+    case "paragraph":
+      return start + textIndex;
+    case "heading": {
+      const lvl = Math.max(1, Math.min(6, Number(node.getAttribute("level") ?? 1)));
+      return start + lvl + 1 + textIndex;
+    }
+    case "codeBlock": {
+      const lang = String(node.getAttribute("language") ?? "");
+      return start + 3 + lang.length + 1 + textIndex;
+    }
+    case "blockquote": {
+      const text = nodeText(node);
+      let line = 0;
+      for (let i = 0; i < Math.min(textIndex, text.length); i++) if (text[i] === "\n") line++;
+      return start + 2 * (line + 1) + textIndex;
+    }
+    default:
+      return start; // lists / hr / unknown → block start
+  }
+}
+
+export function mdOffsetToYPosition(
+  frag: Y.XmlFragment,
+  offset: number,
+): { type: Y.XmlText; index: number } | null {
+  const blocks = fragmentBlockMds(frag);
+  const firstText = (n: any): Y.XmlText | null => {
+    if (n instanceof Y.XmlText) return n;
+    if (n instanceof Y.XmlElement) {
+      for (let j = 0; j < n.length; j++) {
+        const r = firstText(n.get(j));
+        if (r) return r;
+      }
+    }
+    return null;
+  };
+  let pos = 0;
+  for (let i = 0; i < frag.length; i++) {
+    const end = pos + (blocks[i]?.length ?? 0);
+    if (offset <= end) {
+      const within = Math.max(0, offset - pos);
+      const child = frag.get(i) as any;
+      const t = firstText(child);
+      if (!t) return null;
+      let textIdx = 0;
+      if (child instanceof Y.XmlElement) {
+        switch (child.nodeName) {
+          case "paragraph":
+            textIdx = within;
+            break;
+          case "heading": {
+            const lvl = Math.max(1, Math.min(6, Number(child.getAttribute("level") ?? 1)));
+            textIdx = Math.max(0, within - lvl - 1);
+            break;
+          }
+          case "codeBlock": {
+            const lang = String(child.getAttribute("language") ?? "");
+            textIdx = Math.max(0, within - (3 + lang.length + 1));
+            break;
+          }
+          default:
+            textIdx = 0;
+        }
+      } else {
+        textIdx = within;
+      }
+      return { type: t, index: Math.min(textIdx, t.toString().length) };
+    }
+    pos = end + 2;
+  }
+  // past the end → caret at the end of the last text node
+  for (let i = frag.length - 1; i >= 0; i--) {
+    const t = firstText(frag.get(i) as any);
+    if (t) return { type: t, index: t.toString().length };
+  }
+  return null;
 }
 
 export function deriveCollabUrl(serverUrl: string): string {

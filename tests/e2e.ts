@@ -9,6 +9,7 @@ async function main() {
     ["socket", () => import("./e2e-socket")],
     ["sync", () => import("./e2e-sync")],
     ["remote", () => import("./e2e-remote")],
+    ["vault", () => import("./e2e-vault")],
     ["collab", () => import("./e2e-collab")],
     ["loop", () => import("./e2e-loop")],
   ];

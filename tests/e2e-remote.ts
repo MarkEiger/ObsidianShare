@@ -188,6 +188,26 @@ export async function run(): Promise<void> {
       assert(!app.vault.files.has("Docs/Root B.md"), "old name gone");
     });
 
+    await test("poll picks up a remote move (REST-only, no socket event)", async () => {
+      // Root B Polled (renamed earlier) lives at the space root; Deep GP exists
+      const gpE = engine.fileForPageId(rootB.id);
+      assert(gpE, "rootB still mapped");
+      const target = engine.getMapping("Docs/Deep GP.md");
+      assert(target, "Deep GP mapped");
+      await api.movePage(rootB.id, "a0009", target!.pageId);
+      const { updated } = await engine.pollSpaces([spaceCfg]);
+      assert(updated >= 1, "poll applied the move");
+      assert(app.vault.files.has("Docs/Deep GP/Root B Polled.md"), "file moved under Deep GP");
+      assert(!app.vault.files.has("Docs/Root B Polled.md"), "old location gone");
+    });
+
+    await test("poll picks up a remote move back to root", async () => {
+      await api.movePage(rootB.id, "a0010", null);
+      await engine.pollSpaces([spaceCfg]);
+      assert(app.vault.files.has("Docs/Root B Polled.md"), "file back at root");
+      assert(!app.vault.files.has("Docs/Deep GP/Root B Polled.md"), "nested location gone");
+    });
+
     await test("poll is quiet when nothing changed", async () => {
       const r1 = await engine.pollSpaces([spaceCfg]);
       assertEq(r1.updated, 0, "no updates");

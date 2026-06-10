@@ -234,6 +234,18 @@ export async function run(): Promise<void> {
         assertEq(remote.title, "My New Idea", "remote title is the human name");
       });
 
+      await test("new 'Untitled' file is created with an EMPTY title (placeholder mode)", async () => {
+        const f = await idApp.vault.create("IdDocs/Untitled.md", "");
+        await idEngine.pushFile(f as any, idSpace.id, "IdDocs");
+        const entries = Object.entries((idEngine as any).mapping as Record<string, any>)
+          .filter(([p]) => p !== "IdDocs/Untitled.md" && (idApp.vault.files.has(p) || true))
+          .filter(([, m]) => (m.title ?? null) === "");
+        assertEq(entries.length, 1, "one mapping with empty title");
+        const [, m] = entries[0];
+        const remote = await api.getPageMarkdown(m.pageId);
+        assertEq(remote.title ?? "", "", `remote title empty (got ${JSON.stringify(remote.title)})`);
+      });
+
       await test("pushFile update does NOT rename the page to its id", async () => {
         const path = `IdDocs/${idRoot.id}.md`;
         const f = idApp.vault.getAbstractFileByPath(path) as TFile;
