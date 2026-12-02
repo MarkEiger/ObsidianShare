@@ -199,6 +199,7 @@ function mapOutsideCode(md: string, fn: (text: string) => string): string {
 }
 
 const EMBED_TYPES = new Set(["image", "video", "audio", "pdf", "attachment"]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Link/embed targets in a note (outside code): [[x]], ![[x]], [t](x), ![a](x).
 export function collectTargets(md: string): string[] {
@@ -656,6 +657,26 @@ export class AttachmentManager implements LinkResolver {
         const attrs: Record<string, any> = {};
         for (const k of keep) if (r.attrs[k] !== undefined) attrs[k] = r.attrs[k];
         return { src: r.src, attrs, type: kind };
+      },
+      // Page mentions <-> [[Title]] wikilinks. The title (the header shown
+      // via the overlay) is the link text, not the uuid. The page that owns
+      // a clean title gets the bare [[Title]] form; a title collision or a
+      // title with wikilink-breaking characters falls back to [[uuid|Title]],
+      // which still resolves to the right file and round-trips.
+      pageToLink: (pageId, label) => {
+        const eng = this.engine;
+        if (!eng) return pageId;
+        const title = eng.pageTitle(pageId) ?? label;
+        if (title && eng.ownsTitle(pageId, title)) return title;
+        return pageId;
+      },
+      linkToPage: (target) => {
+        const eng = this.engine;
+        const m = eng?.titleToPage(target);
+        if (m) return { pageId: m.pageId, label: m.title, slugId: m.slugId };
+        return UUID_RE.test(target.replace(/\.md$/i, ""))
+          ? { pageId: target.replace(/\.md$/i, "") }
+          : null;
       },
       hrefToLocal: (href) => {
         const f = parseFileUrl(href);

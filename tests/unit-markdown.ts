@@ -16,6 +16,7 @@ import {
   setLinkResolver,
   yPositionToMdOffset,
 } from "../src/markdown";
+import { splitFrontmatter, bodyOf, withAlias } from "../src/frontmatter";
 import { suite, test, assert, assertEq, summary } from "./harness";
 
 function docFrom(nodes: PMNode[]): { doc: Y.Doc; frag: Y.XmlFragment } {
@@ -457,6 +458,128 @@ export async function run(): Promise<void> {
     } finally {
       setLinkResolver(null);
     }
+  });
+
+  await test("page mention serializes by title (bare [[Title]])", () => {
+    const UUID = "019e1e42-c0a3-7179-a62b-66bde3daa005";
+    setLinkResolver({
+      toLocal: (s) => s,
+      toRemote: (s) => s,
+      // engine-like: this page owns the clean title "My Page"
+      pageToLink: (id, label) => (id === UUID ? "My Page" : id),
+      linkToPage: (target) =>
+        target === "My Page"
+          ? { pageId: UUID, label: "My Page", slugId: "sg1" }
+          : /^[0-9a-f-]{36}$/.test(target.replace(/\.md$/, ""))
+            ? { pageId: target.replace(/\.md$/, "") }
+            : null,
+    });
+    try {
+      // Docmost mention -> markdown uses the title, not the uuid
+      const nodes = parseMarkdown(`see [[${UUID}|My Page]]`);
+      const men = nodes[0].content!.find((n) => n.type === "mention")!;
+      assertEq(men.attrs?.entityId, UUID, "entityId resolved");
+      const { frag } = docFrom([
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "see " },
+            { type: "mention", attrs: { id: "x", entityType: "page", entityId: UUID, label: "My Page" } },
+          ],
+        },
+      ]);
+      assertEq(fragmentToMarkdown(frag), "see [[My Page]]", "serializes as [[Title]]");
+    } finally {
+      setLinkResolver(null);
+    }
+  });
+
+  await test("[[Title]] typed in Obsidian round-trips to a page mention", () => {
+    const UUID = "019e8968-a6cd-7d0e-97a0-49684e19eded";
+    setLinkResolver({
+      toLocal: (s) => s,
+      toRemote: (s) => s,
+      pageToLink: (id) => (id === UUID ? "Other" : id),
+      linkToPage: (target) => (target === "Other" ? { pageId: UUID, label: "Other", slugId: "zz" } : null),
+    });
+    try {
+      const nodes = parseMarkdown("link [[Other]] here");
+      const men = nodes[0].content!.find((n) => n.type === "mention")!;
+      assertEq([men.attrs?.entityType, men.attrs?.entityId, men.attrs?.slugId], ["page", UUID, "zz"], "mention attrs");
+    } finally {
+      setLinkResolver(null);
+    }
+  });
+
+  await test("unknown [[Title]] stays plain wikilink text", () => {
+    setLinkResolver({ toLocal: (s) => s, toRemote: (s) => s, pageToLink: (id) => id, linkToPage: () => null });
+    try {
+      assertEq(mdRoundTrip("see [[Nonexistent Page]]"), "see [[Nonexistent Page]]", "left as text");
+    } finally {
+      setLinkResolver(null);
+    }
+  });
+
+  await test("title collision falls back to [[uuid|Title]]", () => {
+    const OWNER = "019e1111-1111-7111-a111-111111111111";
+    const OTHER = "019e2222-2222-7222-a222-222222222222";
+    setLinkResolver({
+      toLocal: (s) => s,
+      toRemote: (s) => s,
+      // OWNER owns "Dup"; OTHER also titled "Dup" but does not own it
+      pageToLink: (id) => (id === OWNER ? "Dup" : id),
+      linkToPage: (target) => (target === "Dup" ? { pageId: OWNER, label: "Dup" } : null),
+    });
+    try {
+      const mk = (id: string) =>
+        docFrom([
+          {
+            type: "paragraph",
+            content: [{ type: "mention", attrs: { id: "x", entityType: "page", entityId: id, label: "Dup" } }],
+          },
+        ]).frag;
+      assertEq(fragmentToMarkdown(mk(OWNER)), "[[Dup]]", "owner uses bare title");
+      assertEq(fragmentToMarkdown(mk(OTHER)), `[[${OTHER}|Dup]]`, "non-owner uses uuid|label");
+    } finally {
+      setLinkResolver(null);
+    }
+  });
+
+  suite("frontmatter: alias handling");
+
+  await test("splitFrontmatter separates fm and body", () => {
+    const raw = `---\naliases:\n  - "My Page"\n---\nhello\nworld`;
+    const s = splitFrontmatter(raw);
+    assertEq(s.body, "hello\nworld", "body");
+    assertEq(s.fmLen, raw.length - "hello\nworld".length, "fmLen");
+    assertEq(bodyOf("no frontmatter here"), "no frontmatter here", "no fm → whole string");
+  });
+
+  await test("a leading horizontal rule is not frontmatter", () => {
+    // "---" with no closing fence is an HR, must stay in the body
+    assertEq(bodyOf("---\njust text"), "---\njust text", "lone --- kept");
+  });
+
+  await test("withAlias refreshes title and preserves the body + other keys", () => {
+    const raw = `---\ncssclass: wide\naliases:\n  - "Old"\n---\nbody text`;
+    const out = withAlias(raw, "New Title");
+    assertEq(bodyOf(out), "body text", "body unchanged");
+    assert(out.includes('- "New Title"'), "new alias");
+    assert(!out.includes('"Old"'), "old alias removed");
+    assert(out.includes("cssclass: wide"), "other keys kept");
+  });
+
+  await test("adding an alias never changes the body hash", () => {
+    const body = "# Heading\n\nsome **text** and a [[Link]]";
+    const withFm = withAlias(body, "Some Title");
+    assertEq(bodyOf(withFm), body, "body identical after aliasing");
+    // round-trip: stripping then re-adding is idempotent
+    assertEq(bodyOf(withAlias(withFm, "Some Title")), body, "idempotent");
+  });
+
+  await test("empty/Untitled produces no alias block", () => {
+    assertEq(withAlias("plain body", ""), "plain body", "no title → no fm");
+    assertEq(withAlias("plain body", "   "), "plain body", "blank title → no fm");
   });
 
   suite("markdown: randomized documents");

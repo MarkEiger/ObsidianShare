@@ -16,6 +16,7 @@ async function main() {
     ["merge", () => import("./e2e-merge")],
     ["attachments", () => import("./e2e-attachments")],
     ["cross", () => import("./e2e-cross")],
+    ["pagelink", () => import("./e2e-pagelink")],
   ];
   for (const [name, load] of suites) {
     try {

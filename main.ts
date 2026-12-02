@@ -6,6 +6,7 @@ import { AttachmentManager } from "./src/attachments";
 import { caretNotifier, remoteCursorField, setRemoteCursors } from "./src/cursors";
 import { DocmostSocket } from "./src/socket";
 import { SyncEngine, hash } from "./src/sync";
+import { splitFrontmatter, withAlias } from "./src/frontmatter";
 import { mergeViaCollab, reconcile } from "./src/merge";
 import { VaultOps } from "./src/vault-ops";
 import { DocmostSettingsTab } from "./src/settings";
@@ -62,7 +63,7 @@ export default class DocmostPlugin extends Plugin {
       await this._sync!.pushFile(file, s.spaceId, s.folder);
       return;
     }
-    const content = await this.app.vault.cachedRead(file);
+    const content = splitFrontmatter(await this.app.vault.cachedRead(file)).body;
     if (m.lastSyncedHash === hash(content)) {
       await this._sync!.pushTitleIfChanged(file, m);
       return;
@@ -89,12 +90,13 @@ export default class DocmostPlugin extends Plugin {
       return;
     }
     const before = await this.app.vault.read(file);
-    const after = before + "a";
+    const { fm, body } = splitFrontmatter(before);
+    const afterBody = body + "a";
     this._suppressRemoteEcho.add(file.path);
-    await this.app.vault.modify(file, after);
+    await this.app.vault.modify(file, fm + afterBody);
     setTimeout(() => this._suppressRemoteEcho.delete(file.path), 1500);
-    const updated = await this.api().updatePageMarkdown(m.pageId, after, this._sync!.pushTitleFor(file));
-    m.lastSyncedHash = hash(after);
+    const updated = await this.api().updatePageMarkdown(m.pageId, afterBody, this._sync!.pushTitleFor(file));
+    m.lastSyncedHash = hash(afterBody);
     await this._sync!.save();
 
     const url = this.settings.serverUrl.replace(/\/+$/, "");
@@ -1149,7 +1151,7 @@ export default class DocmostPlugin extends Plugin {
       }
       new Notice(`Docmost: created remote page for "${file.basename}"`);
     }
-    const initialLocal = await this.app.vault.read(file);
+    const initialLocal = splitFrontmatter(await this.app.vault.read(file)).body;
     const filePath = file.path;
     const mapping = m;
     const sync = this._sync!;
@@ -1206,16 +1208,30 @@ export default class DocmostPlugin extends Plugin {
     return palette[Math.abs(h) % palette.length];
   }
 
+  // Length of the frontmatter prefix in the active editor. The synced
+  // document (and awareness offsets) are body-only, so editor offsets are
+  // shifted by this much relative to the shared document.
+  private activeFmLen(): number {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const file = view?.file;
+    if (!view || !file || !this._activeFile || file.path !== this._activeFile.path) return 0;
+    return splitFrontmatter(view.editor.getValue()).fmLen;
+  }
+
   // Local caret/selection moved → publish to awareness (throttled; fires
   // on every keystroke/selection change in any editor).
   private onLocalCaret(anchor: number, head: number): void {
     if (!this._activeSession || !this._activeFile) return;
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (!view || !view.file || view.file.path !== this._activeFile.path) return;
+    const fm = this.activeFmLen();
+    // editor offset → body offset; a caret inside the frontmatter maps to 0
+    const a = Math.max(0, anchor - fm);
+    const h = Math.max(0, head - fm);
     if (this._caretTimer) window.clearTimeout(this._caretTimer);
     this._caretTimer = window.setTimeout(() => {
       this._caretTimer = null;
-      this._activeSession?.setLocalSelection(anchor, head);
+      this._activeSession?.setLocalSelection(a, h);
     }, 150);
   }
 
@@ -1224,14 +1240,16 @@ export default class DocmostPlugin extends Plugin {
     if (!view || !view.file || !this._activeFile || view.file.path !== this._activeFile.path) return;
     const cm = (view.editor as any)?.cm;
     if (!cm?.dispatch) return;
+    const fm = this.activeFmLen();
     const cursors = peers
       .filter((p) => p.head !== null)
       .map((p) => ({
         clientId: p.clientId,
         name: p.name,
         color: p.color,
-        anchor: p.anchor ?? p.head!,
-        head: p.head!,
+        // body offset → editor offset
+        anchor: (p.anchor ?? p.head!) + fm,
+        head: p.head! + fm,
       }));
     try {
       cm.dispatch({ effects: setRemoteCursors.of(cursors) });
@@ -1253,9 +1271,11 @@ export default class DocmostPlugin extends Plugin {
   // Local text -> live document. Files the text references that are not on
   // the server yet are uploaded FIRST, so the converter writes native embed
   // nodes with server URLs (it resolves links synchronously).
-  private sendLive(filePath: string, content: string): void {
+  private sendLive(filePath: string, rawContent: string): void {
     const session = this._activeSession;
     if (!session) return;
+    // The shared document is body-only; never send the alias frontmatter.
+    const content = splitFrontmatter(rawContent).body;
     const att = this._sync?.attachments;
     const m = this._sync?.getMapping(filePath);
     if (att && m) {
@@ -1266,7 +1286,9 @@ export default class DocmostPlugin extends Plugin {
           .then(() => {
             if (this._activeSession !== session) return;
             const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-            const latest = view && view.file && view.file.path === filePath ? view.editor.getValue() : content;
+            const latestRaw =
+              view && view.file && view.file.path === filePath ? view.editor.getValue() : rawContent;
+            const latest = splitFrontmatter(latestRaw).body;
             session.setMarkdown(latest);
             this.noteLiveSynced(filePath, latest);
           })
@@ -1278,6 +1300,8 @@ export default class DocmostPlugin extends Plugin {
     this.noteLiveSynced(filePath, content);
   }
 
+  // `md` is body-only (the shared document). Apply it to the file's body
+  // while leaving the alias frontmatter untouched.
   private applyRemoteToFile(filePath: string, md: string): void {
     const target = this.app.vault.getAbstractFileByPath(filePath);
     if (!(target instanceof TFile)) return;
@@ -1285,7 +1309,9 @@ export default class DocmostPlugin extends Plugin {
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (view && view.file && view.file.path === filePath) {
       const editor = view.editor;
-      const current = editor.getValue();
+      const whole = editor.getValue();
+      const fmLen = splitFrontmatter(whole).fmLen; // body lives at [fmLen, end)
+      const current = whole.slice(fmLen);
       if (current === md) return;
       let i = 0;
       const min = Math.min(current.length, md.length);
@@ -1294,12 +1320,12 @@ export default class DocmostPlugin extends Plugin {
       while (
         j < current.length - i &&
         j < md.length - i &&
-        current.charCodeAt(current.length - 1 - j) ===
-          md.charCodeAt(md.length - 1 - j)
+        current.charCodeAt(current.length - 1 - j) === md.charCodeAt(md.length - 1 - j)
       )
         j++;
-      const from = editor.offsetToPos(i);
-      const to = editor.offsetToPos(current.length - j);
+      // offsets are into the body; shift into editor coordinates
+      const from = editor.offsetToPos(fmLen + i);
+      const to = editor.offsetToPos(fmLen + current.length - j);
       this._suppressEditorSync = true;
       try {
         editor.replaceRange(md.substring(i, md.length - j), from, to);
@@ -1310,9 +1336,15 @@ export default class DocmostPlugin extends Plugin {
     }
 
     this._suppressEditorSync = true;
-    this.app.vault.modify(target, md).finally(() => {
-      this._suppressEditorSync = false;
-    });
+    this.app.vault
+      .read(target)
+      .then((raw) => {
+        const fm = splitFrontmatter(raw).fm;
+        return this.app.vault.modify(target, fm + md);
+      })
+      .finally(() => {
+        this._suppressEditorSync = false;
+      });
   }
 
   private async guard(fn: () => Promise<void>): Promise<void> {

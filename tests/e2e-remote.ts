@@ -9,6 +9,7 @@ import { App, TFile } from "obsidian";
 import { DocmostApi } from "../src/api";
 import { SyncEngine, hash } from "../src/sync";
 import { DocmostSettings, DEFAULT_SETTINGS, SpaceMapping } from "../src/types";
+import { bodyOf } from "../src/frontmatter";
 import { loadCfg, suite, test, assert, assertEq, createTestSpace, deleteTestSpace, summary } from "./harness";
 
 function makeEngine(api: DocmostApi, spaces: SpaceMapping[], opts: Partial<DocmostSettings> = {}) {
@@ -242,7 +243,10 @@ export async function run(): Promise<void> {
         await api.updatePageMarkdown(idRoot.id, "id body v2");
         const { updated } = await idEngine.pollSpaces([idCfg]);
         assert(updated >= 1, "updated");
-        assertEq(idApp.vault.files.get(`IdDocs/${idRoot.id}.md`), "id body v2", "content updated");
+        const raw = idApp.vault.files.get(`IdDocs/${idRoot.id}.md`) ?? "";
+        assertEq(bodyOf(raw), "id body v2", "content updated (body)");
+        // the file carries the title as an Obsidian alias so [[Title]] resolves
+        assert(/aliases:\s*\n\s*-\s*"Id Root Renamed"/.test(raw), "alias frontmatter present");
       });
     } finally {
       await deleteTestSpace(api as any, idSpace.id);

@@ -6,6 +6,18 @@ import type { AttachmentManager, ResolveCtx } from "./attachments";
 import { DocmostSettings, Mapping, PageMapping, Page, SpaceMapping } from "./types";
 import { ReadOnlyPageError, ReconcileOutcome } from "./merge";
 import { setLinkResolver } from "./markdown";
+import { bodyOf, fileWithAlias } from "./frontmatter";
+
+// A page title is "clean" for a bare [[Title]] wikilink only if it has no
+// characters that break wikilink/alias parsing. Dirty titles fall back to
+// the [[uuid|Title]] form, which still resolves and round-trips.
+function titleIsClean(title: string): boolean {
+  return title.trim().length > 0 && !/[[\]|#\n\r]/.test(title);
+}
+
+function normTitle(title: string): string {
+  return title.trim().toLowerCase();
+}
 
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
 // Last-synced markdown per pageId: the common ancestor for 3-way merges.
@@ -82,13 +94,90 @@ export class SyncEngine {
     this.bases[m.pageId] = content;
   }
 
+  // ---- title <-> page index (for [[Title]] page links) ---------------------
+  //
+  // The mapping is small, so these scan it directly and are always current.
+  // A .md mapping entry is preferred over its sibling folder entry.
+
+  pageTitle(pageId: string): string | undefined {
+    return this.findByPageId(pageId)?.m.title;
+  }
+
+  // The page that "owns" a bare [[Title]] alias: deterministic by pageId so
+  // two pages with the same title never both claim it. The non-owner keeps
+  // working through the [[uuid|Title]] form instead.
+  titleOwner(title: string): PageMapping | undefined {
+    const key = normTitle(title);
+    if (!key) return undefined;
+    let best: PageMapping | undefined;
+    for (const m of Object.values(this.mapping)) {
+      if (!m.title || normTitle(m.title) !== key) continue;
+      if (!best || m.pageId < best.pageId) best = m;
+    }
+    return best;
+  }
+
+  ownsTitle(pageId: string, title: string | undefined): boolean {
+    if (!title || !titleIsClean(title)) return false;
+    return this.titleOwner(title)?.pageId === pageId;
+  }
+
+  // Resolve a wikilink target (a Title, a uuid pageId, or "<uuid>.md"/path)
+  // to the page it points at.
+  titleToPage(target: string): PageMapping | undefined {
+    const t = target.trim();
+    const bare = t.replace(/\.md$/i, "");
+    // exact path match first
+    const byPath = this.mapping[t] ?? this.mapping[bare];
+    if (byPath) return byPath;
+    // a uuid (optionally with .md)
+    const uuidHit = Object.values(this.mapping).find((m) => m.pageId === bare);
+    if (uuidHit) return uuidHit;
+    // otherwise a title
+    return this.titleOwner(t);
+  }
+
+  // ---- canonical body <-> file helpers -------------------------------------
+
+  // The body a page file contributes to sync (frontmatter stripped).
+  async readBody(file: TFile): Promise<string> {
+    return bodyOf(await this.app.vault.read(file));
+  }
+
+  // Write `body` to a page file, refreshing its alias frontmatter from the
+  // page title and preserving any non-alias frontmatter already there.
+  async writeBody(file: TFile, body: string, m: PageMapping): Promise<void> {
+    const prior = await this.app.vault.read(file).catch(() => "");
+    const content = this.settings.idAsFilename ? fileWithAlias(body, m.title, prior) : body;
+    this.suppressEcho?.(file.path);
+    await this.app.vault.modify(file, content);
+  }
+
+  // File text for a newly created page file (no prior frontmatter).
+  fileContentFor(body: string, m: Pick<PageMapping, "title">): string {
+    return this.settings.idAsFilename ? fileWithAlias(body, m.title) : body;
+  }
+
+  // Rewrite only the alias frontmatter if the title changed; never touches
+  // the body (so it can't churn a hash or a merge).
+  async refreshAlias(file: TFile, m: PageMapping): Promise<void> {
+    if (!this.settings.idAsFilename) return;
+    const prior = await this.app.vault.read(file).catch(() => null);
+    if (prior == null) return;
+    const want = fileWithAlias(bodyOf(prior), m.title, prior);
+    if (want !== prior) {
+      this.suppressEcho?.(file.path);
+      await this.app.vault.modify(file, want);
+    }
+  }
+
   // Bring one mapped file and its page together the way Docmost would:
   // merge (never overwrite) content through the live Yjs document.
   async reconcileFile(file: TFile): Promise<ReconcileResult> {
     const m = this.getMapping(file.path);
     if (!m) return "unmapped";
     if (!this.merger) return "no-merger";
-    const local = await this.app.vault.read(file);
+    const local = await this.readBody(file);
     const localDirty = hash(local) !== m.lastSyncedHash;
     // Files the note references must be on the server before the merge
     // writes embed nodes for them (the converter resolves synchronously).
@@ -106,8 +195,7 @@ export class SyncEngine {
       const remote = await this.api.getPageMarkdown(m.pageId);
       const content = await this.toLocalMd(remote.content || "", { pageId: m.pageId, spaceId: m.spaceId });
       if (content !== local) {
-        this.suppressEcho?.(file.path);
-        await this.app.vault.modify(file, content);
+        await this.writeBody(file, content, m);
       }
       this.markSynced(m, content);
       m.remoteUpdatedAt = remote.updatedAt ?? m.remoteUpdatedAt;
@@ -134,8 +222,10 @@ export class SyncEngine {
         break;
     }
     if (out.markdown !== local) {
-      this.suppressEcho?.(file.path);
-      await this.app.vault.modify(file, out.markdown);
+      await this.writeBody(file, out.markdown, m);
+    } else {
+      // body unchanged, but the alias frontmatter may need refreshing
+      await this.refreshAlias(file, m);
     }
     this.markSynced(m, out.markdown);
     m.remoteUpdatedAt = new Date().toISOString();
@@ -372,11 +462,12 @@ export class SyncEngine {
     const localContent = await this.toLocalMd(page.content || "", { pageId, spaceId });
     if (!this.app.vault.getAbstractFileByPath(filePath)) {
       this.suppressEcho?.(filePath);
-      await this.writeMarkdown(filePath, localContent);
+      await this.writeMarkdown(filePath, this.fileContentFor(localContent, { title }));
     }
     this.setMapping(filePath, {
       pageId,
       spaceId,
+      slugId: page.slugId,
       title,
       remoteUpdatedAt: page.updatedAt,
       lastSyncedHash: hash(localContent),
@@ -417,18 +508,21 @@ export class SyncEngine {
 
     let content = "";
     let updatedAt: string | undefined;
+    let slugId: string | undefined = data.slugId;
     try {
       const page = await this.api.getPageMarkdown(data.id);
       content = await this.toLocalMd(page.content || "", { pageId: data.id, spaceId });
       updatedAt = page.updatedAt;
+      slugId = page.slugId ?? slugId;
     } catch {}
 
     this.suppressEcho?.(newPath);
-    await this.writeMarkdown(newPath, content);
+    await this.writeMarkdown(newPath, this.fileContentFor(content, { title }));
     this.setMapping(newPath, {
       pageId: data.id,
       spaceId,
       title,
+      slugId,
       remoteUpdatedAt: updatedAt,
       lastSyncedHash: hash(content),
     });
@@ -492,7 +586,7 @@ export class SyncEngine {
       // recovery copy rather than silently discarded.
       if (af instanceof TFile && e.path.endsWith(".md")) {
         try {
-          const local = await this.app.vault.read(af);
+          const local = bodyOf(await this.app.vault.read(af));
           if (hash(local) !== e.m.lastSyncedHash && local.trim() !== "") {
             await this.saveRecoveryCopy(e.path, local, e.m.title, "page deleted on server");
           }
@@ -576,10 +670,12 @@ export class SyncEngine {
     m.remoteUpdatedAt = remote.updatedAt;
     if (typeof remote.title === "string") m.title = remote.title;
     if (remoteHash === m.lastSyncedHash) {
+      // body already matches; the title may have changed → refresh alias
+      await this.refreshAlias(file, m);
       await this.save();
       return "unchanged";
     }
-    const local = await this.app.vault.read(file);
+    const local = await this.readBody(file);
     if (hash(local) !== m.lastSyncedHash) {
       // Both sides changed: merge instead of skipping (Docmost semantics).
       if (this.merger) {
@@ -589,8 +685,7 @@ export class SyncEngine {
       await this.save();
       return "skipped-dirty";
     }
-    this.suppressEcho?.(path);
-    await this.app.vault.modify(file, remoteContent);
+    await this.writeBody(file, remoteContent, m);
     this.markSynced(m, remoteContent);
     await this.save();
     return "applied";
@@ -751,11 +846,12 @@ export class SyncEngine {
         }
         kept.add(path);
         const localContent = await this.toLocalMd(full.content || "", { pageId: p.id, spaceId });
-        await this.writeMarkdown(path, localContent);
+        await this.writeMarkdown(path, this.fileContentFor(localContent, { title }));
         this.setMapping(path, {
           pageId: p.id,
           spaceId,
           title,
+          slugId: full.slugId,
           remoteUpdatedAt: full.updatedAt,
           lastSyncedHash: hash(localContent),
         });
@@ -771,6 +867,7 @@ export class SyncEngine {
             pageId: p.id,
             spaceId,
             title,
+            slugId: full.slugId,
             remoteUpdatedAt: full.updatedAt,
             lastSyncedHash: hash(localContent),
           });
@@ -827,7 +924,7 @@ export class SyncEngine {
   }
 
   async pushFile(file: TFile, spaceId: string, spaceFolder: string): Promise<void> {
-    const content = await this.app.vault.read(file);
+    const content = await this.readBody(file);
     const existing = this.getMapping(file.path);
     if (existing && this.merger) {
       await this.reconcileFile(file);
@@ -889,14 +986,19 @@ export class SyncEngine {
           }
         }
       }
-      this.setMapping(finalPath, {
+      const newMapping: PageMapping = {
         pageId: p.id,
         spaceId,
         title,
+        slugId: p.slugId,
         remoteUpdatedAt: p.updatedAt,
         lastSyncedHash: hash(content),
-      });
+      };
+      this.setMapping(finalPath, newMapping);
       this.setBase(p.id, content);
+      // Give the freshly-created file its alias frontmatter.
+      const created = this.app.vault.getAbstractFileByPath(finalPath);
+      if (created instanceof TFile) await this.refreshAlias(created, newMapping);
       this.socket?.emitAddTreeNode(spaceId, parentPageId, this.treeNodeFromPage(p));
     }
     await this.save();
@@ -925,7 +1027,9 @@ export class SyncEngine {
     if (!m) return false;
     const full = await this.api.getPageMarkdown(m.pageId);
     const localContent = await this.toLocalMd(full.content || "", { pageId: m.pageId, spaceId: m.spaceId });
-    await this.app.vault.modify(file, localContent);
+    if (typeof full.title === "string") m.title = full.title;
+    if (full.slugId) m.slugId = full.slugId;
+    await this.writeBody(file, localContent, m);
     this.markSynced(m, localContent);
     m.remoteUpdatedAt = full.updatedAt;
     await this.save();
@@ -950,7 +1054,7 @@ export class SyncEngine {
         }
         continue;
       }
-      const local = await this.app.vault.read(file);
+      const local = await this.readBody(file);
       const localHash = hash(local);
       const remote = await this.api.getPageMarkdown(m.pageId);
       const remoteLocal = await this.toLocalMd(remote.content || "", { pageId: m.pageId, spaceId: m.spaceId });
@@ -978,11 +1082,13 @@ export class SyncEngine {
         continue;
       }
       if (remoteHash !== m.lastSyncedHash) {
-        this.suppressEcho?.(path);
-        await this.app.vault.modify(file, remoteLocal);
+        if (typeof remote.title === "string") m.title = remote.title;
+        if (remote.slugId) m.slugId = remote.slugId;
+        await this.writeBody(file, remoteLocal, m);
         this.markSynced(m, remoteLocal);
-        m.title = remote.title ?? m.title;
         pulled++;
+      } else {
+        await this.refreshAlias(file, m);
       }
       m.remoteUpdatedAt = remote.updatedAt;
     }

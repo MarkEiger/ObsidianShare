@@ -75,6 +75,9 @@ export interface PageMapping {
   // idAsFilename is on, so this is the only authoritative source for
   // what to render in the UI.
   title?: string;
+  // Docmost page slug, needed to build a complete page-mention node
+  // ({ entityId, slugId, label }) when a [[Title]] link is pushed.
+  slugId?: string;
 }
 
 export type Mapping = Record<string, PageMapping>;
