@@ -10,6 +10,10 @@ export type CollabStatus = "disconnected" | "connecting" | "connected" | "error"
 export interface CollabSessionEvents {
   onRemoteMarkdown: (md: string) => void;
   onStatus: (status: CollabStatus) => void;
+  // First server sync only: given the server's markdown, return what the
+  // document should become (3-way merge with the local file, see
+  // merge.ts), or null to keep the server state. Replaces seedIfEmpty.
+  resolveInitial?: (remoteMd: string) => string | null;
 }
 
 // Another participant on the same page, as exposed by Hocuspocus awareness.
@@ -111,8 +115,21 @@ export class CollabSession {
         }
       },
       onSynced: ({ state }) => {
+        const first = !this.synced;
         this.synced = true;
         const md = fragmentToMarkdown(this.fragment);
+        if (first && this.events.resolveInitial) {
+          this.pendingSeed = null;
+          let want: string | null = null;
+          try {
+            want = this.events.resolveInitial(md);
+          } catch {}
+          if (want !== null && want !== md && !this.isReadOnly()) this.setMarkdown(want);
+          const out = fragmentToMarkdown(this.fragment);
+          this.lastEmittedMd = out;
+          this.events.onRemoteMarkdown(out);
+          return;
+        }
         if (this.pendingSeed !== null) {
           const seed = this.pendingSeed;
           this.pendingSeed = null;
@@ -322,6 +339,16 @@ export class CollabSession {
       this.setMarkdown(md);
     } else {
     }
+  }
+
+  // Server granted only read access (page trashed, or no edit permission).
+  isReadOnly(): boolean {
+    return (this.provider as any).authorizedScope === "readonly";
+  }
+
+  // Local Yjs updates the server has not acknowledged yet.
+  hasUnsyncedChanges(): boolean {
+    return (this.provider as any).hasUnsyncedChanges === true;
   }
 
   isSynced(): boolean {

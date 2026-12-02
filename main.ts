@@ -5,6 +5,7 @@ import { CollabClient, CollabSession, RemotePeer, deriveCollabUrl } from "./src/
 import { caretNotifier, remoteCursorField, setRemoteCursors } from "./src/cursors";
 import { DocmostSocket } from "./src/socket";
 import { SyncEngine, hash } from "./src/sync";
+import { mergeViaCollab, reconcile } from "./src/merge";
 import { VaultOps } from "./src/vault-ops";
 import { DocmostSettingsTab } from "./src/settings";
 import { DEFAULT_SETTINGS, DocmostSettings } from "./src/types";
@@ -13,6 +14,9 @@ export default class DocmostPlugin extends Plugin {
   private _api: DocmostApi | null = null;
   private _sync: SyncEngine | null = null;
   private _collab: CollabClient | null = null;
+  // Hocuspocus client used only to merge offline edits when realtime is off.
+  private _mergeCollab: CollabClient | null = null;
+  private _baseSaveTimer: number | null = null;
   private _socket: DocmostSocket | null = null;
   private _activeSession: CollabSession | null = null;
   private _activeFile: TFile | null = null;
@@ -58,7 +62,17 @@ export default class DocmostPlugin extends Plugin {
       return;
     }
     const content = await this.app.vault.cachedRead(file);
-    if (m.lastSyncedHash === hash(content)) return;
+    if (m.lastSyncedHash === hash(content)) {
+      await this._sync!.pushTitleIfChanged(file, m);
+      return;
+    }
+    if (this._sync!.hasMerger()) {
+      // Merge into the live document like a reconnecting Docmost client;
+      // a REST content update would replace the whole page.
+      await this._sync!.reconcileFile(file);
+      await this._sync!.pushTitleIfChanged(file, m);
+      return;
+    }
     // pushTitleFor: never send the basename as title in idAsFilename mode —
     // the basename is the page UUID and would rename the page for everyone.
     const title = this._sync!.pushTitleFor(file);
@@ -348,6 +362,7 @@ export default class DocmostPlugin extends Plugin {
         if (!file || file.path !== this._activeFile.path) return;
         const content = editor.getValue();
         this._activeSession.setMarkdown(content);
+        this.noteLiveSynced(file.path, content);
       }),
     );
 
@@ -578,6 +593,8 @@ export default class DocmostPlugin extends Plugin {
 
   async onunload(): Promise<void> {
     await this.stopRealtime();
+    await this._mergeCollab?.closeAll();
+    this._mergeCollab = null;
     this.teardownSocket();
     this._displayAsAStyle?.remove();
     this._displayAsAStyle = null;
@@ -1009,11 +1026,37 @@ export default class DocmostPlugin extends Plugin {
         setTimeout(() => this._suppressRemoteEcho.delete(path), 1500);
       });
       this._sync.setContentGuard((pageId) => this.isActiveCollabPage(pageId));
+      this._sync.setMerger((pageId, base, local, dirty) =>
+        mergeViaCollab(this.mergeCollab(), pageId, base, local, dirty),
+      );
       await this._sync.load();
       this.refreshTitleOverlays();
     } else {
       this._sync.setSocket(this.ensureSocket());
     }
+  }
+
+  private mergeCollab(): CollabClient {
+    if (this._collab) return this._collab;
+    if (!this._mergeCollab) {
+      this._mergeCollab = new CollabClient(deriveCollabUrl(this.settings.serverUrl), () =>
+        this.api().collabToken(),
+      );
+    }
+    return this._mergeCollab;
+  }
+
+  // In a live session file and document agree after every applied change:
+  // record that as the merge ancestor (debounced to disk).
+  private noteLiveSynced(filePath: string, content: string): void {
+    const m = this._sync?.getMapping(filePath);
+    if (!m) return;
+    this._sync!.markSynced(m, content);
+    if (this._baseSaveTimer) window.clearTimeout(this._baseSaveTimer);
+    this._baseSaveTimer = window.setTimeout(() => {
+      this._baseSaveTimer = null;
+      this._sync?.save().catch(() => {});
+    }, 2000);
   }
 
   async startRealtime(): Promise<void> {
@@ -1093,16 +1136,36 @@ export default class DocmostPlugin extends Plugin {
     }
     const initialLocal = await this.app.vault.read(file);
     const filePath = file.path;
-    const session = await this._collab.open(m.pageId, {
+    const mapping = m;
+    const sync = this._sync!;
+    let session: CollabSession | null = null;
+    session = await this._collab.open(m.pageId, {
       onStatus: (s) => {
       },
       onRemoteMarkdown: (md) => {
         this.applyRemoteToFile(filePath, md);
+        this.noteLiveSynced(filePath, md);
+      },
+      // Offline edits in the file meet the server document: 3-way merge,
+      // the way Docmost replays a client's unsynced drafts on reconnect.
+      resolveInitial: (remoteMd) => {
+        const dirty = hash(initialLocal) !== mapping.lastSyncedHash;
+        if (session?.isReadOnly()) {
+          if (dirty && initialLocal !== remoteMd) {
+            sync.saveRecoveryCopy(filePath, initialLocal, mapping.title, "read-only on server").catch(() => {});
+          }
+          return null;
+        }
+        const out = reconcile(sync.getBase(mapping.pageId), initialLocal, remoteMd, dirty);
+        if (out.kind === "no-base") {
+          sync.saveRecoveryCopy(filePath, initialLocal, mapping.title, "conflict without common ancestor").catch(() => {});
+          return null;
+        }
+        return out.markdown;
       },
     });
     this._activeSession = session;
     this._activeFile = file;
-    session.seedIfEmpty(initialLocal);
 
     // presence: tell others who we are, and render their carets here
     session.setLocalUser(this.presenceName(), this.presenceColor());
