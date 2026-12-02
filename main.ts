@@ -2,6 +2,8 @@ import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder, normalizeP
 import { io, Socket } from "socket.io-client";
 import { DocmostApi } from "./src/api";
 import { CollabClient, CollabSession, RemotePeer, deriveCollabUrl } from "./src/collab";
+import * as CollabModule from "./src/collab";
+import { AttachmentManager } from "./src/attachments";
 import { caretNotifier, remoteCursorField, setRemoteCursors } from "./src/cursors";
 import { DocmostSocket } from "./src/socket";
 import { SyncEngine, hash } from "./src/sync";
@@ -59,20 +61,9 @@ export default class DocmostPlugin extends Plugin {
     }
     const content = await this.app.vault.cachedRead(file);
     if (m.lastSyncedHash === hash(content)) return;
-    // pushTitleFor: never send the basename as title in idAsFilename mode —
-    // the basename is the page UUID and would rename the page for everyone.
-    const title = this._sync!.pushTitleFor(file);
-    const updated = await this.api().updatePageMarkdown(m.pageId, content, title);
-    m.lastSyncedHash = hash(content);
-    m.remoteUpdatedAt = updated?.updatedAt ?? m.remoteUpdatedAt;
-    if (title !== undefined) m.title = title;
-    await this._sync!.save();
-    this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
-      title: title ?? m.title,
-      slugId: (updated as any)?.slugId,
-      parentPageId: updated?.parentPageId ?? null,
-      icon: updated?.icon ?? null,
-    });
+    // pushFile uploads referenced local files and sends native attachment
+    // nodes; it also never sends the basename as title in idAsFilename mode.
+    await this._sync!.pushFile(file, s.spaceId, s.folder);
   }
 
   async testSocketEmit(): Promise<void> {
@@ -353,6 +344,11 @@ export default class DocmostPlugin extends Plugin {
 
     this.registerEvent(
       this.app.vault.on("modify", (f) => {
+        if (f instanceof TFile && f.extension !== "md") {
+          if (!this._ready || this.isSuppressed(f.path)) return;
+          this.enqueue(`modify-attachment ${f.path}`, () => this.onVaultOther("modify", f));
+          return;
+        }
         if (!(f instanceof TFile) || f.extension !== "md") return;
         if (this._suppressEditorSync) return;
         if (this.isSuppressed(f.path)) return;
@@ -384,6 +380,8 @@ export default class DocmostPlugin extends Plugin {
         }
         if (f instanceof TFile && f.extension === "md") {
           this.enqueue(`rename-file ${oldPath} → ${f.path}`, () => this.onVaultRename(f, oldPath));
+        } else if (f instanceof TFile) {
+          this.enqueue(`rename-attachment ${oldPath} → ${f.path}`, () => this.onVaultOther("rename", f, oldPath));
         } else if (f instanceof TFolder) {
           this.enqueue(`rename-folder ${oldPath} → ${f.path}`, () => this.onVaultRenameFolder(f, oldPath));
         }
@@ -403,6 +401,8 @@ export default class DocmostPlugin extends Plugin {
           this.enqueue(`create-folder ${f.path}`, () => this.onVaultCreateFolder(f));
         } else if (f instanceof TFile && f.extension === "md") {
           this.enqueue(`create-file ${f.path}`, () => this.onVaultCreateFile(f));
+        } else if (f instanceof TFile) {
+          this.enqueue(`create-attachment ${f.path}`, () => this.onVaultOther("create", f));
         }
       }),
     );
@@ -421,6 +421,8 @@ export default class DocmostPlugin extends Plugin {
         }
         if (f instanceof TFile && f.extension === "md") {
           this.enqueue(`delete-file ${f.path}`, () => this.onVaultDeleteFile(f.path));
+        } else if (f instanceof TFile) {
+          this.enqueue(`delete-attachment ${f.path}`, () => this.onVaultOther("delete", f));
         } else if (f instanceof TFolder) {
           this.enqueue(`delete-folder ${f.path}`, () => this.onVaultDeleteFolder(f.path));
         }
@@ -567,6 +569,16 @@ export default class DocmostPlugin extends Plugin {
     if (!this.settings.authToken) return;
     await this.ensureSync();
     await this.ops().onDeleteFile(path);
+  }
+
+  private async onVaultOther(kind: "create" | "rename" | "delete" | "modify", f: TFile, oldPath?: string): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    const ops = this.ops();
+    if (kind === "create") ops.onCreateOther(f);
+    else if (kind === "rename") ops.onRenameOther(f, oldPath!);
+    else if (kind === "delete") ops.onDeleteOther(f.path);
+    else await ops.onModifyOther(f);
   }
 
   private async onVaultDeleteFolder(path: string): Promise<void> {
@@ -1010,6 +1022,21 @@ export default class DocmostPlugin extends Plugin {
       });
       this._sync.setContentGuard((pageId) => this.isActiveCollabPage(pageId));
       await this._sync.load();
+      const attachments = new AttachmentManager({
+        app: this.app,
+        settings: this.settings,
+        api: () => this.api(),
+        suppress: (path) => {
+          this._suppressRemoteEcho.add(path);
+          this._seenPaths.add(path);
+          setTimeout(() => this._suppressRemoteEcho.delete(path), 1500);
+        },
+      });
+      await attachments.load();
+      this._sync.setAttachments(attachments);
+      // Live collab converter hook (collab.ts exposes setLinkResolver once
+      // the formatting work lands; harmless no-op before that).
+      (CollabModule as any).setLinkResolver?.(attachments);
       this.refreshTitleOverlays();
     } else {
       this._sync.setSocket(this.ensureSocket());

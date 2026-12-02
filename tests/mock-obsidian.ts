@@ -34,6 +34,7 @@ export interface RequestUrlResponse {
   headers: Record<string, string | string[]>;
   text: string;
   json: any;
+  arrayBuffer: ArrayBuffer;
 }
 
 export async function requestUrl(params: RequestUrlParam): Promise<RequestUrlResponse> {
@@ -42,7 +43,8 @@ export async function requestUrl(params: RequestUrlParam): Promise<RequestUrlRes
     headers: params.headers,
     body: params.body as any,
   });
-  const text = await res.text();
+  const arrayBuffer = await res.arrayBuffer();
+  const text = new TextDecoder().decode(arrayBuffer);
   const headers: Record<string, string | string[]> = {};
   res.headers.forEach((v, k) => (headers[k] = v));
   const setCookie = (res.headers as any).getSetCookie?.() as string[] | undefined;
@@ -56,7 +58,7 @@ export async function requestUrl(params: RequestUrlParam): Promise<RequestUrlRes
   if (params.throw !== false && (res.status < 200 || res.status >= 300)) {
     throw new Error(`Request failed, status ${res.status}`);
   }
-  return { status: res.status, headers, text, json };
+  return { status: res.status, headers, text, json, arrayBuffer };
 }
 
 // ---- vault tree ------------------------------------------------------------
@@ -97,14 +99,22 @@ type VaultEvent = "create" | "modify" | "delete" | "rename";
 type Handler = (...args: any[]) => void;
 
 export class Vault {
-  files = new Map<string, string>(); // path -> content
+  // path -> content: string for text, ArrayBuffer for binary files. Typed
+  // loosely so existing suites can keep calling string methods on .get().
+  files = new Map<string, any>();
   folders = new Set<string>(); // folder paths (no trailing slash)
   private handlers = new Map<VaultEvent, Set<Handler>>();
   adapter = {
     read: async (path: string): Promise<string> => {
       const p = normalizePath(path);
       if (!this.files.has(p)) throw new Error(`ENOENT: ${p}`);
-      return this.files.get(p)!;
+      const v = this.files.get(p)!;
+      return typeof v === "string" ? v : new TextDecoder().decode(v);
+    },
+    readBinary: async (path: string): Promise<ArrayBuffer> => {
+      const p = normalizePath(path);
+      if (!this.files.has(p)) throw new Error(`ENOENT: ${p}`);
+      return toBuffer(this.files.get(p)!);
     },
     write: async (path: string, content: string): Promise<void> => {
       const p = normalizePath(path);
@@ -179,6 +189,30 @@ export class Vault {
     if (this.files.has(p)) return new TFile(this, p);
     if (this.folders.has(p)) return new TFolder(this, p);
     return null;
+  }
+
+  getFiles(): TFile[] {
+    return [...this.files.keys()].map((p) => new TFile(this, p));
+  }
+
+  async readBinary(file: TFile): Promise<ArrayBuffer> {
+    return this.adapter.readBinary(file.path);
+  }
+
+  async createBinary(path: string, data: ArrayBuffer): Promise<TFile> {
+    const p = normalizePath(path);
+    if (this.files.has(p)) throw new Error(`File already exists: ${p}`);
+    this._mkdirp(dirOf(p));
+    this.files.set(p, data.slice(0));
+    const f = new TFile(this, p);
+    this.emit("create", f);
+    return f;
+  }
+
+  async modifyBinary(file: TFile, data: ArrayBuffer): Promise<void> {
+    if (!this.files.has(file.path)) throw new Error(`ENOENT: ${file.path}`);
+    this.files.set(file.path, data.slice(0));
+    this.emit("modify", file);
   }
 
   getMarkdownFiles(): TFile[] {
@@ -290,6 +324,12 @@ export class App {
     onLayoutReady: (cb: () => void): void => void cb(),
     iterateAllLeaves: (_cb: (leaf: any) => void): void => {},
   };
+}
+
+function toBuffer(v: string | ArrayBuffer): ArrayBuffer {
+  if (typeof v !== "string") return v.slice(0);
+  const u = new TextEncoder().encode(v);
+  return u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
 }
 
 function dirOf(p: string): string {

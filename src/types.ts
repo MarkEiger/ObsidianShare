@@ -19,6 +19,17 @@ export interface DocmostSettings {
   // How often to poll /pages/recent per enabled space for changes made by
   // other users (Yjs edits produce no socket event). 0 disables polling.
   pollSeconds: number;
+  // Attachments / non-markdown files (src/attachments.ts).
+  syncAttachments: boolean;
+  // Downloaded attachments land in "<spaceFolder>/<attachmentFolder>".
+  attachmentFolder: string;
+  // Title of the per-space root page that collects files dropped at the
+  // space root that no note references.
+  unreferencedPageTitle: string;
+  // Grace period before a newly created non-md file counts as
+  // "unreferenced" (Obsidian creates a pasted image BEFORE it inserts the
+  // link into the note).
+  unreferencedDelayMs: number;
 }
 
 export const DEFAULT_SETTINGS: DocmostSettings = {
@@ -31,6 +42,10 @@ export const DEFAULT_SETTINGS: DocmostSettings = {
   displayAsA: false,
   idAsFilename: false,
   pollSeconds: 30,
+  syncAttachments: true,
+  attachmentFolder: "_attachments",
+  unreferencedPageTitle: "Files",
+  unreferencedDelayMs: 4000,
 };
 
 export interface Space {
@@ -63,3 +78,28 @@ export interface PageMapping {
 }
 
 export type Mapping = Record<string, PageMapping>;
+
+// One server-side copy of a local file. Docmost attachments belong to a
+// page, so the same local file referenced from two spaces gets two copies.
+export interface AttachmentRemote {
+  attachmentId: string;
+  pageId?: string;
+  spaceId?: string;
+  fileName: string;
+  mimeType?: string;
+  fileSize?: number;
+}
+
+export interface AttachmentRecord {
+  remotes: AttachmentRemote[];
+  // The local file was deleted by the user. The record is kept so notes
+  // that still reference it keep pointing at the server copy.
+  deleted?: boolean;
+}
+
+export interface AttachmentState {
+  // keyed by vault path of the local file
+  files: Record<string, AttachmentRecord>;
+  // spaceId -> pageId of the "Files" page holding unreferenced root files
+  filesPages: Record<string, string>;
+}

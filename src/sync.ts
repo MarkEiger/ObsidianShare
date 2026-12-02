@@ -2,6 +2,7 @@ import { App, TAbstractFile, TFile, TFolder, normalizePath, Notice } from "obsid
 import { generateKeyBetween } from "fractional-indexing";
 import { DocmostApi } from "./api";
 import { DocmostSocket, TreeNodeData } from "./socket";
+import type { AttachmentManager, ResolveCtx } from "./attachments";
 import { DocmostSettings, Mapping, PageMapping, Page, SpaceMapping } from "./types";
 
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
@@ -11,6 +12,7 @@ export class SyncEngine {
   private mapping: Mapping = {};
   private suppressEcho: ((path: string) => void) | null = null;
   private contentGuard: ((pageId: string) => boolean) | null = null;
+  attachments: AttachmentManager | null = null;
 
   constructor(
     private app: App,
@@ -34,6 +36,30 @@ export class SyncEngine {
   // pollSpaces never REST-overwrites a document the CRDT stream owns.
   setContentGuard(fn: (pageId: string) => boolean): void {
     this.contentGuard = fn;
+  }
+
+  setAttachments(a: AttachmentManager | null): void {
+    this.attachments = a;
+    a?.setEngine(this);
+  }
+
+  // Server markdown → what the vault file holds (attachment URLs become
+  // vault paths, missing files are downloaded). Hashes are always taken of
+  // THIS form.
+  async toLocalMd(md: string, ctx: ResolveCtx): Promise<string> {
+    if (!this.attachments) return md;
+    return this.attachments.localizeMarkdown(md, ctx);
+  }
+
+  // Vault markdown → what is sent to the server (local files uploaded and
+  // rewritten to native image/attachment/video nodes).
+  async toRemoteMd(md: string, ctx: ResolveCtx): Promise<{ md: string; pending: boolean }> {
+    if (!this.attachments) return { md, pending: false };
+    return this.attachments.remotizeMarkdown(md, ctx);
+  }
+
+  isAttachmentPath(path: string): boolean {
+    return !!this.attachments?.isAttachmentPath(path);
   }
 
   private treeNodeFromPage(p: Page): TreeNodeData {
@@ -202,16 +228,17 @@ export class SyncEngine {
     const title = page.title || "";
     const stem = this.settings.idAsFilename ? pageId : sanitize(title || "Untitled");
     const filePath = normalizePath(`${parentDir}/${stem}.md`);
+    const localContent = await this.toLocalMd(page.content || "", { pageId, spaceId });
     if (!this.app.vault.getAbstractFileByPath(filePath)) {
       this.suppressEcho?.(filePath);
-      await this.writeMarkdown(filePath, page.content || "");
+      await this.writeMarkdown(filePath, localContent);
     }
     this.setMapping(filePath, {
       pageId,
       spaceId,
       title,
       remoteUpdatedAt: page.updatedAt,
-      lastSyncedHash: hash(page.content || ""),
+      lastSyncedHash: hash(localContent),
     });
     const dirPath = normalizePath(`${parentDir}/${stem}`);
     this.suppressEcho?.(dirPath);
@@ -250,7 +277,7 @@ export class SyncEngine {
     let updatedAt: string | undefined;
     try {
       const page = await this.api.getPageMarkdown(data.id);
-      content = page.content || "";
+      content = await this.toLocalMd(page.content || "", { pageId: data.id, spaceId });
       updatedAt = page.updatedAt;
     } catch {}
 
@@ -391,7 +418,7 @@ export class SyncEngine {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) return "unmapped";
     const remote = await this.api.getPageMarkdown(pageId);
-    const remoteContent = remote.content || "";
+    const remoteContent = await this.toLocalMd(remote.content || "", { pageId, spaceId: m.spaceId });
     const remoteHash = hash(remoteContent);
     m.remoteUpdatedAt = remote.updatedAt;
     if (typeof remote.title === "string") m.title = remote.title;
@@ -508,6 +535,7 @@ export class SyncEngine {
 
   renameFolder(oldPath: string, newPath: string): { folderRekeyed: boolean; descendants: number } {
     if (oldPath === newPath) return { folderRekeyed: !!this.mapping[oldPath], descendants: 0 };
+    this.attachments?.renamePrefix(oldPath, newPath);
     let folderRekeyed = false;
     if (this.mapping[oldPath]) {
       this.mapping[newPath] = this.mapping[oldPath];
@@ -563,13 +591,14 @@ export class SyncEngine {
           path = normalizePath(`${parentDir}/${stem}.md`);
         }
         kept.add(path);
-        await this.writeMarkdown(path, full.content);
+        const localContent = await this.toLocalMd(full.content || "", { pageId: p.id, spaceId });
+        await this.writeMarkdown(path, localContent);
         this.setMapping(path, {
           pageId: p.id,
           spaceId,
           title,
           remoteUpdatedAt: full.updatedAt,
-          lastSyncedHash: hash(full.content),
+          lastSyncedHash: hash(localContent),
         });
         count++;
 
@@ -583,7 +612,7 @@ export class SyncEngine {
             spaceId,
             title,
             remoteUpdatedAt: full.updatedAt,
-            lastSyncedHash: hash(full.content),
+            lastSyncedHash: hash(localContent),
           });
           await walk(children, dir, depth + 1);
         }
@@ -616,6 +645,11 @@ export class SyncEngine {
 
     for (const f of victims) {
       if (kept.has(f.path)) continue;
+      // Non-markdown files are attachments or user files, never pages —
+      // the sweep only reconciles pages. The managed attachments folder
+      // is left alone too.
+      if (f instanceof TFile && f.extension !== "md") continue;
+      if (this.isAttachmentPath(f.path)) continue;
       // A non-empty folder that survives this far has kept descendants
       // inside it — leave it so vault.delete doesn't recurse into them.
       if (f instanceof TFolder && f.children.length > 0) continue;
@@ -637,7 +671,10 @@ export class SyncEngine {
     const existing = this.getMapping(file.path);
     if (existing) {
       const title = this.pushTitleFor(file);
-      const updated = await this.api.updatePageMarkdown(existing.pageId, content, title);
+      const remoteMd = (
+        await this.toRemoteMd(content, { pageId: existing.pageId, spaceId: existing.spaceId, sourcePath: file.path })
+      ).md;
+      const updated = await this.api.updatePageMarkdown(existing.pageId, remoteMd, title);
       existing.lastSyncedHash = hash(content);
       existing.remoteUpdatedAt = updated?.updatedAt ?? existing.remoteUpdatedAt;
       if (title !== undefined) existing.title = title;
@@ -656,12 +693,19 @@ export class SyncEngine {
           ? ""
           : file.basename;
       const parentPageId = await this.ensureAncestorPages(file.path, spaceFolder, spaceId);
+      // Attachments are per page: files not on the server yet can only be
+      // uploaded once the page exists, so create first, then fix up.
+      const first = await this.toRemoteMd(content, { spaceId, sourcePath: file.path });
       const p = await this.api.createPage({
         spaceId,
         title,
         parentPageId: parentPageId ?? undefined,
-        content,
+        content: first.md,
       });
+      if (first.pending) {
+        const second = await this.toRemoteMd(content, { pageId: p.id, spaceId, sourcePath: file.path });
+        await this.api.updatePageMarkdown(p.id, second.md);
+      }
       // With idAsFilename on, the on-disk file is always {pageId}.md.
       // Rename the freshly-created local file using the id the server
       // just handed back, then anchor the mapping on the new path.
@@ -694,8 +738,9 @@ export class SyncEngine {
     const m = this.getMapping(file.path);
     if (!m) return false;
     const full = await this.api.getPageMarkdown(m.pageId);
-    await this.app.vault.modify(file, full.content || "");
-    m.lastSyncedHash = hash(full.content || "");
+    const localContent = await this.toLocalMd(full.content || "", { pageId: m.pageId, spaceId: m.spaceId });
+    await this.app.vault.modify(file, localContent);
+    m.lastSyncedHash = hash(localContent);
     m.remoteUpdatedAt = full.updatedAt;
     await this.save();
     return true;
@@ -713,13 +758,15 @@ export class SyncEngine {
       const local = await this.app.vault.read(file);
       const localHash = hash(local);
       const remote = await this.api.getPageMarkdown(m.pageId);
-      const remoteHash = hash(remote.content || "");
+      const remoteLocal = await this.toLocalMd(remote.content || "", { pageId: m.pageId, spaceId: m.spaceId });
+      const remoteHash = hash(remoteLocal);
       if (localHash !== m.lastSyncedHash && remoteHash !== m.lastSyncedHash) {
         new Notice(`Conflict (local wins): ${path}`);
       }
       if (localHash !== m.lastSyncedHash) {
         const title = this.pushTitleFor(file);
-        const updated = await this.api.updatePageMarkdown(m.pageId, local, title);
+        const remoteMd = (await this.toRemoteMd(local, { pageId: m.pageId, spaceId: m.spaceId, sourcePath: path })).md;
+        const updated = await this.api.updatePageMarkdown(m.pageId, remoteMd, title);
         m.lastSyncedHash = localHash;
         if (title !== undefined) m.title = title;
         this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
@@ -734,7 +781,7 @@ export class SyncEngine {
       }
       if (remoteHash !== m.lastSyncedHash) {
         this.suppressEcho?.(path);
-        await this.app.vault.modify(file, remote.content || "");
+        await this.app.vault.modify(file, remoteLocal);
         m.lastSyncedHash = remoteHash;
         m.title = remote.title ?? m.title;
         pulled++;
@@ -750,6 +797,7 @@ export class SyncEngine {
         .filter((f) => f.path === folder || f.path.startsWith(folder + "/"));
       for (const f of files) {
         if (this.getMapping(f.path)) continue;
+        if (this.isAttachmentPath(f.path)) continue;
         await this.pushFile(f, s.spaceId, s.folder);
         pushed++;
       }

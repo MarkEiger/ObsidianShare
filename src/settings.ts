@@ -171,6 +171,48 @@ export class DocmostSettingsTab extends PluginSettingTab {
           }),
       );
 
+    containerEl.createEl("h3", { text: "Attachments" });
+
+    new Setting(containerEl)
+      .setName("Sync attachments and other files")
+      .setDesc(
+        "Download files referenced by Docmost pages, and upload files your notes link to (![[x.png]], [[file.pdf]], ![](x.png)) as native Docmost images/attachments.",
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.syncAttachments !== false).onChange(async (v) => {
+          this.plugin.settings.syncAttachments = v;
+          await this.plugin.saveSettings();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Attachment folder")
+      .setDesc("Downloaded attachments are stored in this subfolder of each space folder. It is never synced as a page.")
+      .addText((t) =>
+        t
+          .setPlaceholder("_attachments")
+          .setValue(this.plugin.settings.attachmentFolder ?? "_attachments")
+          .onChange(async (v) => {
+            this.plugin.settings.attachmentFolder = v.trim().replace(/^\/+|\/+$/g, "") || "_attachments";
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Page for loose files")
+      .setDesc(
+        "A file dropped into a space folder that no note links to is attached to its folder's page; at the space root it goes to a page with this title.",
+      )
+      .addText((t) =>
+        t
+          .setPlaceholder("Files")
+          .setValue(this.plugin.settings.unreferencedPageTitle ?? "Files")
+          .onChange(async (v) => {
+            this.plugin.settings.unreferencedPageTitle = v.trim() || "Files";
+            await this.plugin.saveSettings();
+          }),
+      );
+
     new Setting(containerEl)
       .setName('Display all names as "A"')
       .setDesc("Cosmetic only — files on disk keep their real names.")

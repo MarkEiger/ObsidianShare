@@ -210,4 +210,91 @@ export class DocmostApi {
   async deletePage(pageId: string): Promise<void> {
     await this.request("/pages/delete", { pageId });
   }
+
+  async appendPageMarkdown(pageId: string, content: string): Promise<Page> {
+    const r = await this.request<any>("/pages/update", {
+      pageId,
+      content,
+      format: "markdown",
+      operation: "append",
+    });
+    return unwrapItem<Page>(r);
+  }
+
+  // ---- attachments -------------------------------------------------------
+
+  private authHeaders(): Record<string, string> {
+    const h: Record<string, string> = {};
+    if (this.token) {
+      h["Authorization"] = `Bearer ${this.token}`;
+      h["Cookie"] = `authToken=${this.token}`;
+    }
+    return h;
+  }
+
+  // Multipart upload to POST /api/files/upload. requestUrl has no FormData
+  // support, so the body is assembled by hand (binary-safe).
+  async uploadFile(
+    pageId: string,
+    fileName: string,
+    data: ArrayBuffer,
+    mimeType = "application/octet-stream",
+  ): Promise<AttachmentInfo> {
+    const boundary = "----docmostsync" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const enc = new TextEncoder();
+    const safeName = fileName.replace(/["\r\n]/g, "_");
+    const parts: Uint8Array[] = [
+      enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="pageId"\r\n\r\n${pageId}\r\n`),
+      enc.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: ${mimeType}\r\n\r\n`,
+      ),
+      new Uint8Array(data),
+      enc.encode(`\r\n--${boundary}--\r\n`),
+    ];
+    const total = parts.reduce((n, p) => n + p.byteLength, 0);
+    const body = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      body.set(p, off);
+      off += p.byteLength;
+    }
+    const contentType = `multipart/form-data; boundary=${boundary}`;
+    const res = await requestUrl({
+      url: `${this.base()}/files/upload`,
+      method: "POST",
+      headers: { ...this.authHeaders(), "Content-Type": contentType, Accept: "application/json" },
+      contentType,
+      body: body.buffer,
+      throw: false,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Docmost POST /files/upload -> ${res.status}: ${res.text?.slice(0, 200)}`);
+    }
+    return unwrapItem<AttachmentInfo>(JSON.parse(res.text));
+  }
+
+  // GET a file by its server URL ("/api/files/<id>/<name>" or absolute).
+  async downloadFile(src: string): Promise<ArrayBuffer> {
+    const url = /^https?:\/\//i.test(src) ? src : `${this.serverUrl}${src.startsWith("/") ? "" : "/"}${src}`;
+    const res = await requestUrl({ url, method: "GET", headers: this.authHeaders(), throw: false });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Docmost GET ${src} -> ${res.status}`);
+    }
+    return res.arrayBuffer;
+  }
+
+  async fileInfo(attachmentId: string): Promise<AttachmentInfo> {
+    const r = await this.request<any>("/files/info", { attachmentId });
+    return unwrapItem<AttachmentInfo>(r);
+  }
+}
+
+export interface AttachmentInfo {
+  id: string;
+  fileName: string;
+  fileSize?: number;
+  fileExt?: string;
+  mimeType?: string;
+  pageId?: string;
+  spaceId?: string;
 }
