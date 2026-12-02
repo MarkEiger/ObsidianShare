@@ -13,13 +13,15 @@ export interface CollabSessionEvents {
 }
 
 // Another participant on the same page, as exposed by Hocuspocus awareness.
-// `offset` is a position into OUR markdown rendering of the doc (the same
-// text the Obsidian editor shows), or null when they have no cursor placed.
+// anchor/head are positions into OUR markdown rendering of the doc (the
+// same text the Obsidian editor shows); anchor !== head means they have
+// text selected. Both null when no cursor is placed.
 export interface RemotePeer {
   clientId: number;
   name: string;
   color: string;
-  offset: number | null;
+  anchor: number | null;
+  head: number | null;
 }
 
 const FIELD = "default";
@@ -239,24 +241,33 @@ export class CollabSession {
     } catch {}
   }
 
-  // Publish our caret (an offset into our markdown text) to other clients.
-  setLocalCursorAtMdOffset(offset: number | null): void {
+  // Publish our caret or selection (markdown offsets) to other clients.
+  // anchor !== head shows up as a highlighted range in Docmost.
+  setLocalSelection(anchor: number | null, head: number | null = anchor): void {
     const aw = this.awareness;
     if (!aw) return;
     try {
-      if (offset === null) {
+      if (anchor === null || head === null) {
         aw.setLocalStateField("cursor", null);
         return;
       }
-      const pos = mdOffsetToYPosition(this.fragment, offset);
-      if (!pos) {
+      const aPos = mdOffsetToYPosition(this.fragment, anchor);
+      const hPos = anchor === head ? aPos : mdOffsetToYPosition(this.fragment, head);
+      if (!aPos || !hPos) {
         aw.setLocalStateField("cursor", null);
         return;
       }
-      const rel = Y.createRelativePositionFromTypeIndex(pos.type, pos.index);
-      const relJson = Y.relativePositionToJSON(rel);
-      aw.setLocalStateField("cursor", { anchor: relJson, head: relJson });
+      const aJson = Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(aPos.type, aPos.index));
+      const hJson =
+        anchor === head
+          ? aJson
+          : Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(hPos.type, hPos.index));
+      aw.setLocalStateField("cursor", { anchor: aJson, head: hJson });
     } catch {}
+  }
+
+  setLocalCursorAtMdOffset(offset: number | null): void {
+    this.setLocalSelection(offset, offset);
   }
 
   // Subscribe to other participants' cursors. Returns an unsubscribe fn.
@@ -265,23 +276,27 @@ export class CollabSession {
     if (!aw) return () => {};
     const emit = () => {
       const peers: RemotePeer[] = [];
+      const decode = (relJson: any): number | null => {
+        try {
+          const rel = Y.createRelativePositionFromJSON(relJson);
+          const abs = Y.createAbsolutePositionFromRelativePosition(rel, this.doc);
+          return abs ? yPositionToMdOffset(this.fragment, abs.type, abs.index) : null;
+        } catch {
+          return null;
+        }
+      };
       for (const [clientId, state] of aw.getStates()) {
         if (clientId === aw.clientID) continue;
         const user = (state as any)?.user;
         const cursor = (state as any)?.cursor;
-        let offset: number | null = null;
-        if (cursor?.head) {
-          try {
-            const rel = Y.createRelativePositionFromJSON(cursor.head);
-            const abs = Y.createAbsolutePositionFromRelativePosition(rel, this.doc);
-            if (abs) offset = yPositionToMdOffset(this.fragment, abs.type, abs.index);
-          } catch {}
-        }
+        const head = cursor?.head ? decode(cursor.head) : null;
+        const anchor = cursor?.anchor ? decode(cursor.anchor) : head;
         peers.push({
           clientId,
           name: String(user?.name ?? "user"),
           color: String(user?.color ?? "#f783ac"),
-          offset,
+          anchor: anchor ?? head,
+          head,
         });
       }
       try {

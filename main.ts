@@ -216,7 +216,7 @@ export default class DocmostPlugin extends Plugin {
     this.addSettingTab(new DocmostSettingsTab(this.app, this));
     this.registerEditorExtension([
       remoteCursorField,
-      caretNotifier((offset) => this.onLocalCaret(offset)),
+      caretNotifier((anchor, head) => this.onLocalCaret(anchor, head)),
     ]);
 
     this.addCommand({
@@ -1128,16 +1128,16 @@ export default class DocmostPlugin extends Plugin {
     return palette[Math.abs(h) % palette.length];
   }
 
-  // Local caret moved → publish to awareness (throttled; fires on every
-  // keystroke/selection change in any editor).
-  private onLocalCaret(offset: number): void {
+  // Local caret/selection moved → publish to awareness (throttled; fires
+  // on every keystroke/selection change in any editor).
+  private onLocalCaret(anchor: number, head: number): void {
     if (!this._activeSession || !this._activeFile) return;
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (!view || !view.file || view.file.path !== this._activeFile.path) return;
     if (this._caretTimer) window.clearTimeout(this._caretTimer);
     this._caretTimer = window.setTimeout(() => {
       this._caretTimer = null;
-      this._activeSession?.setLocalCursorAtMdOffset(offset);
+      this._activeSession?.setLocalSelection(anchor, head);
     }, 150);
   }
 
@@ -1147,8 +1147,14 @@ export default class DocmostPlugin extends Plugin {
     const cm = (view.editor as any)?.cm;
     if (!cm?.dispatch) return;
     const cursors = peers
-      .filter((p) => p.offset !== null)
-      .map((p) => ({ clientId: p.clientId, name: p.name, color: p.color, offset: p.offset! }));
+      .filter((p) => p.head !== null)
+      .map((p) => ({
+        clientId: p.clientId,
+        name: p.name,
+        color: p.color,
+        anchor: p.anchor ?? p.head!,
+        head: p.head!,
+      }));
     try {
       cm.dispatch({ effects: setRemoteCursors.of(cursors) });
     } catch {}

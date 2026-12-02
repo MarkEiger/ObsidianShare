@@ -206,15 +206,36 @@ export async function run(): Promise<void> {
         const bob = aSawPeers.find((p) => p.name === "Bob");
         assert(bob, `A sees Bob (peers: ${JSON.stringify(aSawPeers.map((p) => p.name))})`);
         assertEq(bob!.color, "#1098ad", "color carried");
-        assertEq(bob!.offset, want, "cursor offset matches");
+        assertEq(bob!.head, want, "cursor offset matches");
+        assertEq(bob!.anchor, want, "caret = collapsed selection");
       });
 
-      // clearing the cursor clears the offset but keeps presence
+      // a highlighted range arrives with distinct anchor/head
+      const selFrom = base.indexOf("first paragraph");
+      const selTo = selFrom + "first paragraph".length;
+      sessionB.setLocalSelection(selFrom, selTo);
+      await eventually(() => {
+        const bob = aSawPeers.find((p) => p.name === "Bob");
+        assert(bob, "Bob still present");
+        assertEq(bob!.anchor, selFrom, "selection anchor");
+        assertEq(bob!.head, selTo, "selection head");
+      });
+
+      // backward selection (head before anchor) keeps direction
+      sessionB.setLocalSelection(selTo, selFrom);
+      await eventually(() => {
+        const bob = aSawPeers.find((p) => p.name === "Bob");
+        assertEq(bob!.anchor, selTo, "backward anchor");
+        assertEq(bob!.head, selFrom, "backward head");
+      });
+
+      // clearing the cursor clears positions but keeps presence
       sessionB.setLocalCursorAtMdOffset(null);
       await eventually(() => {
         const bob = aSawPeers.find((p) => p.name === "Bob");
         assert(bob, "Bob still present");
-        assertEq(bob!.offset, null, "offset cleared");
+        assertEq(bob!.head, null, "head cleared");
+        assertEq(bob!.anchor, null, "anchor cleared");
       });
       unsub();
     });

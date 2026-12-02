@@ -9,7 +9,14 @@ export interface RemoteCursorSpec {
   clientId: number;
   name: string;
   color: string;
-  offset: number;
+  anchor: number;
+  head: number;
+}
+
+// "#1098ad" → "#1098ad40" (25% alpha) for the selection wash; anything
+// non-hex falls back to a neutral translucent highlight.
+function selectionColor(color: string): string {
+  return /^#[0-9a-f]{6}$/i.test(color) ? color + "40" : "rgba(128,128,128,0.25)";
 }
 
 export const setRemoteCursors = StateEffect.define<RemoteCursorSpec[]>();
@@ -57,18 +64,27 @@ export const remoteCursorField = StateField.define<DecorationSet>({
     for (const e of tr.effects) {
       if (e.is(setRemoteCursors)) {
         const len = tr.newDoc.length;
-        deco = Decoration.set(
-          e.value
-            .filter((c) => c.offset >= 0 && c.offset <= len)
-            .sort((a, b) => a.offset - b.offset)
-            .map((c) =>
-              Decoration.widget({
-                widget: new CursorWidget(c.name, c.color),
-                side: -1,
-              }).range(c.offset),
-            ),
-          true,
-        );
+        const clamp = (n: number) => Math.max(0, Math.min(len, n));
+        const ranges = [];
+        for (const c of e.value) {
+          const from = clamp(Math.min(c.anchor, c.head));
+          const to = clamp(Math.max(c.anchor, c.head));
+          if (to > from) {
+            ranges.push(
+              Decoration.mark({
+                attributes: { style: `background-color: ${selectionColor(c.color)};` },
+                class: "docmost-remote-selection",
+              }).range(from, to),
+            );
+          }
+          ranges.push(
+            Decoration.widget({
+              widget: new CursorWidget(c.name, c.color),
+              side: -1,
+            }).range(clamp(c.head)),
+          );
+        }
+        deco = Decoration.set(ranges, true);
       }
     }
     return deco;
@@ -76,11 +92,14 @@ export const remoteCursorField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-// Reports the local caret offset so it can be published to awareness.
-export function caretNotifier(cb: (offset: number) => void) {
+// Reports the local caret/selection so it can be published to awareness.
+export function caretNotifier(cb: (anchor: number, head: number) => void) {
   return EditorView.updateListener.of((u) => {
     if (u.selectionSet || u.docChanged || u.focusChanged) {
-      if (u.view.hasFocus) cb(u.state.selection.main.head);
+      if (u.view.hasFocus) {
+        const sel = u.state.selection.main;
+        cb(sel.anchor, sel.head);
+      }
     }
   });
 }
