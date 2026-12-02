@@ -3,12 +3,31 @@ import { generateKeyBetween } from "fractional-indexing";
 import { DocmostApi } from "./api";
 import { DocmostSocket, TreeNodeData } from "./socket";
 import { DocmostSettings, Mapping, PageMapping, Page, SpaceMapping } from "./types";
+import { ReadOnlyPageError, ReconcileOutcome } from "./merge";
 
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
+// Last-synced markdown per pageId: the common ancestor for 3-way merges.
+const BASES_PATH = ".obsidian/plugins/docmost-sync/bases.json";
+// Unsynced local edits the server can no longer take (page trashed /
+// read-only, or both sides changed with no known ancestor) are kept here,
+// outside every space folder, like Docmost's "refused-copy" recovery.
+export const RECOVERY_DIR = "Docmost recovery";
+
+// Merges `local` into the page's live document (merge.ts mergeViaCollab).
+export type ContentMerger = (
+  pageId: string,
+  base: string | undefined,
+  local: string,
+  localDirty: boolean,
+) => Promise<ReconcileOutcome>;
+
+export type ReconcileResult = "unchanged" | "pulled" | "pushed" | "merged" | "recovered" | "unmapped" | "no-merger";
 const LOG = "[docmost-sync]";
 
 export class SyncEngine {
   private mapping: Mapping = {};
+  private bases: Record<string, string> = {};
+  private merger: ContentMerger | null = null;
   private suppressEcho: ((path: string) => void) | null = null;
   private contentGuard: ((pageId: string) => boolean) | null = null;
 
@@ -36,6 +55,105 @@ export class SyncEngine {
     this.contentGuard = fn;
   }
 
+  // main.ts / tests plug in the Hocuspocus-backed merge. Without one, the
+  // engine falls back to the legacy REST paths.
+  setMerger(fn: ContentMerger | null): void {
+    this.merger = fn;
+  }
+
+  hasMerger(): boolean {
+    return !!this.merger;
+  }
+
+  getBase(pageId: string): string | undefined {
+    return this.bases[pageId];
+  }
+
+  setBase(pageId: string, content: string): void {
+    this.bases[pageId] = content;
+  }
+
+  // File and server agree on `content` now.
+  markSynced(m: PageMapping, content: string): void {
+    m.lastSyncedHash = hash(content);
+    this.bases[m.pageId] = content;
+  }
+
+  // Bring one mapped file and its page together the way Docmost would:
+  // merge (never overwrite) content through the live Yjs document.
+  async reconcileFile(file: TFile): Promise<ReconcileResult> {
+    const m = this.getMapping(file.path);
+    if (!m) return "unmapped";
+    if (!this.merger) return "no-merger";
+    const local = await this.app.vault.read(file);
+    const localDirty = hash(local) !== m.lastSyncedHash;
+    let out: ReconcileOutcome;
+    try {
+      out = await this.merger(m.pageId, this.bases[m.pageId], local, localDirty);
+    } catch (e) {
+      if (!(e instanceof ReadOnlyPageError)) throw e;
+      // Server refuses our write. Keep the local work aside, then follow
+      // the server like any read-only Docmost client.
+      if (localDirty) await this.saveRecoveryCopy(file.path, local, m.title, "read-only on server");
+      const remote = await this.api.getPageMarkdown(m.pageId);
+      const content = remote.content || "";
+      if (content !== local) {
+        this.suppressEcho?.(file.path);
+        await this.app.vault.modify(file, content);
+      }
+      this.markSynced(m, content);
+      m.remoteUpdatedAt = remote.updatedAt ?? m.remoteUpdatedAt;
+      await this.save();
+      return localDirty ? "recovered" : "pulled";
+    }
+    let result: ReconcileResult;
+    switch (out.kind) {
+      case "unchanged":
+        result = "unchanged";
+        break;
+      case "remote":
+        result = "pulled";
+        break;
+      case "pushed":
+        result = "pushed";
+        break;
+      case "merged":
+        result = "merged";
+        break;
+      case "no-base":
+        await this.saveRecoveryCopy(file.path, local, m.title, "conflict without common ancestor");
+        result = "recovered";
+        break;
+    }
+    if (out.markdown !== local) {
+      this.suppressEcho?.(file.path);
+      await this.app.vault.modify(file, out.markdown);
+    }
+    this.markSynced(m, out.markdown);
+    m.remoteUpdatedAt = new Date().toISOString();
+    await this.save();
+    return result;
+  }
+
+  async saveRecoveryCopy(path: string, content: string, title: string | undefined, why: string): Promise<string> {
+    const stem = (title && title.trim()) || path.split("/").pop()!.replace(/\.md$/, "");
+    const safe = stem.replace(/[\\/:*?"<>|#^[\]]/g, "-").slice(0, 80) || "Untitled";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    if (!this.app.vault.getAbstractFileByPath(RECOVERY_DIR)) {
+      try {
+        await this.app.vault.createFolder(RECOVERY_DIR);
+      } catch {}
+    }
+    let target = normalizePath(`${RECOVERY_DIR}/${safe} ${stamp}.md`);
+    for (let n = 2; this.app.vault.getAbstractFileByPath(target); n++) {
+      target = normalizePath(`${RECOVERY_DIR}/${safe} ${stamp} ${n}.md`);
+    }
+    this.suppressEcho?.(target);
+    await this.app.vault.create(target, content);
+    new Notice(`Docmost: kept your unsynced edits of "${stem}" in ${target} (${why})`);
+    return target;
+  }
+
   private treeNodeFromPage(p: Page): TreeNodeData {
     return {
       id: p.id,
@@ -59,6 +177,11 @@ export class SyncEngine {
     } catch {
       this.mapping = {};
     }
+    try {
+      this.bases = JSON.parse(await this.app.vault.adapter.read(BASES_PATH));
+    } catch {
+      this.bases = {};
+    }
   }
 
   async save(): Promise<void> {
@@ -70,6 +193,10 @@ export class SyncEngine {
       MAPPING_PATH,
       JSON.stringify(this.mapping, null, 2),
     );
+    // drop ancestors of pages no longer mapped
+    const live = new Set(Object.values(this.mapping).map((m) => m.pageId));
+    for (const id of Object.keys(this.bases)) if (!live.has(id)) delete this.bases[id];
+    await this.app.vault.adapter.write(BASES_PATH, JSON.stringify(this.bases));
   }
 
   getMapping(path: string): PageMapping | undefined {
@@ -213,6 +340,7 @@ export class SyncEngine {
       remoteUpdatedAt: page.updatedAt,
       lastSyncedHash: hash(page.content || ""),
     });
+    this.setBase(pageId, page.content || "");
     const dirPath = normalizePath(`${parentDir}/${stem}`);
     this.suppressEcho?.(dirPath);
     await this.ensureDir(dirPath);
@@ -263,6 +391,7 @@ export class SyncEngine {
       remoteUpdatedAt: updatedAt,
       lastSyncedHash: hash(content),
     });
+    this.setBase(data.id, content);
     await this.save();
     return newPath;
   }
@@ -318,6 +447,16 @@ export class SyncEngine {
     for (const e of ordered) {
       if (!e) continue;
       const af = this.app.vault.getAbstractFileByPath(e.path);
+      // Docmost trashes the page; a writer's unsynced edits are kept as a
+      // recovery copy rather than silently discarded.
+      if (af instanceof TFile && e.path.endsWith(".md")) {
+        try {
+          const local = await this.app.vault.read(af);
+          if (hash(local) !== e.m.lastSyncedHash && local.trim() !== "") {
+            await this.saveRecoveryCopy(e.path, local, e.m.title, "page deleted on server");
+          }
+        } catch {}
+      }
       if (e.path.endsWith(".md")) this.removeMapping(e.path);
       else this.removeSubtreeMappings(e.path);
       if (af) {
@@ -401,12 +540,17 @@ export class SyncEngine {
     }
     const local = await this.app.vault.read(file);
     if (hash(local) !== m.lastSyncedHash) {
+      // Both sides changed: merge instead of skipping (Docmost semantics).
+      if (this.merger) {
+        const r = await this.reconcileFile(file);
+        return r === "merged" || r === "pulled" || r === "recovered" ? "applied" : "unchanged";
+      }
       await this.save();
       return "skipped-dirty";
     }
     this.suppressEcho?.(path);
     await this.app.vault.modify(file, remoteContent);
-    m.lastSyncedHash = remoteHash;
+    this.markSynced(m, remoteContent);
     await this.save();
     return "applied";
   }
@@ -476,6 +620,7 @@ export class SyncEngine {
       spaceId,
       lastSyncedHash: hash(""),
     });
+    this.setBase(p.id, "");
     this.socket?.emitAddTreeNode(spaceId, parentPageId, this.treeNodeFromPage(p));
     return p.id;
   }
@@ -571,6 +716,7 @@ export class SyncEngine {
           remoteUpdatedAt: full.updatedAt,
           lastSyncedHash: hash(full.content),
         });
+        this.setBase(p.id, full.content);
         count++;
 
         const children = await this.api.sidebarPages(spaceId, p.id);
@@ -635,7 +781,10 @@ export class SyncEngine {
   async pushFile(file: TFile, spaceId: string, spaceFolder: string): Promise<void> {
     const content = await this.app.vault.read(file);
     const existing = this.getMapping(file.path);
-    if (existing) {
+    if (existing && this.merger) {
+      await this.reconcileFile(file);
+      await this.pushTitleIfChanged(file, existing);
+    } else if (existing) {
       const title = this.pushTitleFor(file);
       const updated = await this.api.updatePageMarkdown(existing.pageId, content, title);
       existing.lastSyncedHash = hash(content);
@@ -685,9 +834,28 @@ export class SyncEngine {
         remoteUpdatedAt: p.updatedAt,
         lastSyncedHash: hash(content),
       });
+      this.setBase(p.id, content);
       this.socket?.emitAddTreeNode(spaceId, parentPageId, this.treeNodeFromPage(p));
     }
     await this.save();
+  }
+
+  // Titles are a plain REST field in Docmost: last write wins. Push ours
+  // only when it differs from the last title we know the server had.
+  async pushTitleIfChanged(file: TFile, m: PageMapping): Promise<boolean> {
+    const title = this.pushTitleFor(file);
+    if (title === undefined || title === (m.title ?? "")) return false;
+    const updated = await this.api.updatePageTitle(m.pageId, title);
+    m.title = title;
+    m.remoteUpdatedAt = updated?.updatedAt ?? m.remoteUpdatedAt;
+    this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
+      title,
+      slugId: (updated as any)?.slugId,
+      parentPageId: updated?.parentPageId ?? null,
+      icon: updated?.icon ?? null,
+    });
+    await this.save();
+    return true;
   }
 
   async pullFile(file: TFile): Promise<boolean> {
@@ -695,7 +863,7 @@ export class SyncEngine {
     if (!m) return false;
     const full = await this.api.getPageMarkdown(m.pageId);
     await this.app.vault.modify(file, full.content || "");
-    m.lastSyncedHash = hash(full.content || "");
+    this.markSynced(m, full.content || "");
     m.remoteUpdatedAt = full.updatedAt;
     await this.save();
     return true;
@@ -710,6 +878,15 @@ export class SyncEngine {
       if (!enabledIds.has(m.spaceId)) continue;
       const file = this.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) continue;
+      if (this.merger) {
+        const r = await this.reconcileFile(file);
+        if (r === "pushed" || r === "merged") pushed++;
+        if (r === "pulled" || r === "merged" || r === "recovered") pulled++;
+        if (await this.pushTitleIfChanged(file, m).catch(() => false)) {
+          if (r !== "pushed" && r !== "merged") pushed++;
+        }
+        continue;
+      }
       const local = await this.app.vault.read(file);
       const localHash = hash(local);
       const remote = await this.api.getPageMarkdown(m.pageId);
@@ -720,7 +897,7 @@ export class SyncEngine {
       if (localHash !== m.lastSyncedHash) {
         const title = this.pushTitleFor(file);
         const updated = await this.api.updatePageMarkdown(m.pageId, local, title);
-        m.lastSyncedHash = localHash;
+        this.markSynced(m, local);
         if (title !== undefined) m.title = title;
         this.socket?.emitUpdateOne(m.spaceId, m.pageId, {
           title: title ?? m.title,
@@ -735,7 +912,7 @@ export class SyncEngine {
       if (remoteHash !== m.lastSyncedHash) {
         this.suppressEcho?.(path);
         await this.app.vault.modify(file, remote.content || "");
-        m.lastSyncedHash = remoteHash;
+        this.markSynced(m, remote.content || "");
         m.title = remote.title ?? m.title;
         pulled++;
       }

@@ -13,6 +13,7 @@ async function main() {
     ["vault", () => import("./e2e-vault")],
     ["collab", () => import("./e2e-collab")],
     ["loop", () => import("./e2e-loop")],
+    ["merge", () => import("./e2e-merge")],
   ];
   for (const [name, load] of suites) {
     try {
