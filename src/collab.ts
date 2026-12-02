@@ -11,6 +11,7 @@ import {
   fragmentToMarkdown,
   mdOffsetToYPosition,
   yPositionToMdOffset,
+  withResolveContext,
 } from "./markdown";
 
 // Conversion lives in ./markdown; re-exported for existing callers/tests.
@@ -28,8 +29,10 @@ export {
   getLinkResolver,
   yPositionToMdOffset,
   yToPm,
+  withResolveContext,
+  getResolveContext,
 } from "./markdown";
-export type { LinkResolver, EmbedKind, PMNode, PMMark } from "./markdown";
+export type { LinkResolver, EmbedKind, PMNode, PMMark, ResolveContext } from "./markdown";
 
 export type CollabStatus = "disconnected" | "connecting" | "connected" | "error";
 
@@ -143,7 +146,7 @@ export class CollabSession {
       onSynced: ({ state }) => {
         const first = !this.synced;
         this.synced = true;
-        const md = fragmentToMarkdown(this.fragment);
+        const md = this.render();
         if (first && this.events.resolveInitial) {
           this.pendingSeed = null;
           let want: string | null = null;
@@ -151,7 +154,7 @@ export class CollabSession {
             want = this.events.resolveInitial(md);
           } catch {}
           if (want !== null && want !== md && !this.isReadOnly()) this.setMarkdown(want);
-          const out = fragmentToMarkdown(this.fragment);
+          const out = this.render();
           this.lastEmittedMd = out;
           this.events.onRemoteMarkdown(out);
           return;
@@ -180,7 +183,7 @@ export class CollabSession {
 
     this.fragment.observeDeep(() => {
       if (this.suppressEmit) return;
-      const md = fragmentToMarkdown(this.fragment);
+      const md = this.render();
       if (md === this.lastEmittedMd) return;
       this.lastEmittedMd = md;
       this.events.onRemoteMarkdown(md);
@@ -194,15 +197,25 @@ export class CollabSession {
   setMarkdown(md: string): void {
     this.suppressEmit = true;
     try {
-      applyMarkdown(this.fragment, md);
-      this.lastEmittedMd = fragmentToMarkdown(this.fragment);
+      this.inCtx(() => applyMarkdown(this.fragment, md));
+      this.lastEmittedMd = this.render();
     } finally {
       this.suppressEmit = false;
     }
   }
 
   getMarkdown(): string {
-    return fragmentToMarkdown(this.fragment);
+    return this.render();
+  }
+
+  // Every conversion of this page's document runs with the page as the
+  // link-resolver context (attachment placement, relative links).
+  private inCtx<T>(fn: () => T): T {
+    return withResolveContext({ pageId: this.pageId }, fn);
+  }
+
+  private render(): string {
+    return this.inCtx(() => fragmentToMarkdown(this.fragment));
   }
 
   // ---- presence (cursors of other users) ---------------------------------
@@ -232,8 +245,8 @@ export class CollabSession {
         aw.setLocalStateField("cursor", null);
         return;
       }
-      const aPos = mdOffsetToYPosition(this.fragment, anchor);
-      const hPos = anchor === head ? aPos : mdOffsetToYPosition(this.fragment, head);
+      const aPos = this.inCtx(() => mdOffsetToYPosition(this.fragment, anchor));
+      const hPos = anchor === head ? aPos : this.inCtx(() => mdOffsetToYPosition(this.fragment, head));
       if (!aPos || !hPos) {
         aw.setLocalStateField("cursor", null);
         return;
@@ -261,7 +274,7 @@ export class CollabSession {
         try {
           const rel = Y.createRelativePositionFromJSON(relJson);
           const abs = Y.createAbsolutePositionFromRelativePosition(rel, this.doc);
-          return abs ? yPositionToMdOffset(this.fragment, abs.type, abs.index) : null;
+          return abs ? this.inCtx(() => yPositionToMdOffset(this.fragment, abs.type, abs.index)) : null;
         } catch {
           return null;
         }
@@ -298,7 +311,7 @@ export class CollabSession {
       this.pendingSeed = md;
       return;
     }
-    const have = fragmentToMarkdown(this.fragment);
+    const have = this.render();
     if (have.length === 0 && md.length > 0) {
       this.setMarkdown(md);
     } else {

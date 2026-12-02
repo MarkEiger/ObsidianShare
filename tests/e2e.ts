@@ -14,6 +14,8 @@ async function main() {
     ["collab", () => import("./e2e-collab")],
     ["loop", () => import("./e2e-loop")],
     ["merge", () => import("./e2e-merge")],
+    ["attachments", () => import("./e2e-attachments")],
+    ["cross", () => import("./e2e-cross")],
   ];
   for (const [name, load] of suites) {
     try {

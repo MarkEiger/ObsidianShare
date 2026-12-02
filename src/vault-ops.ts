@@ -252,6 +252,7 @@ export class VaultOps {
     if (!(this.app.vault.getAbstractFileByPath(folder.path) instanceof TFolder)) return;
     this.engine.renameFolder(oldPath, folder.path);
     await this.engine.save();
+    if (this.engine.isAttachmentPath(folder.path) || this.engine.isAttachmentPath(oldPath)) return;
 
     const m = this.engine.getMapping(folder.path);
     const newSpace = this.engine.spaceForPath(folder.path, this.host.settings.spaces);
@@ -352,6 +353,7 @@ export class VaultOps {
 
   async onCreateFile(file: TFile): Promise<void> {
     if (this.engine.getMapping(file.path)) return;
+    if (this.engine.isAttachmentPath(file.path)) return;
     const s = this.engine.spaceForFile(file.path, this.host.settings.spaces);
     if (!s) return;
     try {
@@ -365,6 +367,8 @@ export class VaultOps {
 
   async onCreateFolder(folder: TFolder): Promise<void> {
     if (this.engine.getMapping(folder.path)) return;
+    // the managed attachments folder is storage, not a page
+    if (this.engine.isAttachmentPath(folder.path)) return;
     const s = this.engine.spaceForFile(folder.path, this.host.settings.spaces);
     if (!s) return;
     try {
@@ -423,5 +427,26 @@ export class VaultOps {
         new Notice(`Docmost: folder delete failed — ${msg}`);
       }
     }
+  }
+
+  // ---- non-markdown files (attachments) -----------------------------------
+  //
+  // Delegated to AttachmentManager; see src/attachments.ts for the rules.
+  // Nothing here ever deletes server data.
+
+  onCreateOther(file: TFile): void {
+    this.engine.attachments?.onLocalCreate(file);
+  }
+
+  onRenameOther(file: TFile, oldPath: string): void {
+    this.engine.attachments?.onLocalRename(file, oldPath);
+  }
+
+  onDeleteOther(path: string): void {
+    this.engine.attachments?.onLocalDelete(path);
+  }
+
+  async onModifyOther(file: TFile): Promise<void> {
+    await this.engine.attachments?.onLocalModify(file);
   }
 }

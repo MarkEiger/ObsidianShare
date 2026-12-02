@@ -2,6 +2,7 @@ import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder, normalizeP
 import { io, Socket } from "socket.io-client";
 import { DocmostApi } from "./src/api";
 import { CollabClient, CollabSession, RemotePeer, deriveCollabUrl } from "./src/collab";
+import { AttachmentManager } from "./src/attachments";
 import { caretNotifier, remoteCursorField, setRemoteCursors } from "./src/cursors";
 import { DocmostSocket } from "./src/socket";
 import { SyncEngine, hash } from "./src/sync";
@@ -66,27 +67,9 @@ export default class DocmostPlugin extends Plugin {
       await this._sync!.pushTitleIfChanged(file, m);
       return;
     }
-    if (this._sync!.hasMerger()) {
-      // Merge into the live document like a reconnecting Docmost client;
-      // a REST content update would replace the whole page.
-      await this._sync!.reconcileFile(file);
-      await this._sync!.pushTitleIfChanged(file, m);
-      return;
-    }
-    // pushTitleFor: never send the basename as title in idAsFilename mode —
-    // the basename is the page UUID and would rename the page for everyone.
-    const title = this._sync!.pushTitleFor(file);
-    const updated = await this.api().updatePageMarkdown(m.pageId, content, title);
-    m.lastSyncedHash = hash(content);
-    m.remoteUpdatedAt = updated?.updatedAt ?? m.remoteUpdatedAt;
-    if (title !== undefined) m.title = title;
-    await this._sync!.save();
-    this.ensureSocket()?.emitUpdateOne(m.spaceId, m.pageId, {
-      title: title ?? m.title,
-      slugId: (updated as any)?.slugId,
-      parentPageId: updated?.parentPageId ?? null,
-      icon: updated?.icon ?? null,
-    });
+    // pushFile merges through the live document when a merger is set
+    // (uploading referenced local files first) and pushes the title.
+    await this._sync!.pushFile(file, s.spaceId, s.folder);
   }
 
   async testSocketEmit(): Promise<void> {
@@ -360,14 +343,17 @@ export default class DocmostPlugin extends Plugin {
         if (this._suppressEditorSync) return;
         const file = (info as any)?.file as TFile | undefined;
         if (!file || file.path !== this._activeFile.path) return;
-        const content = editor.getValue();
-        this._activeSession.setMarkdown(content);
-        this.noteLiveSynced(file.path, content);
+        this.sendLive(file.path, editor.getValue());
       }),
     );
 
     this.registerEvent(
       this.app.vault.on("modify", (f) => {
+        if (f instanceof TFile && f.extension !== "md") {
+          if (!this._ready || this.isSuppressed(f.path)) return;
+          this.enqueue(`modify-attachment ${f.path}`, () => this.onVaultOther("modify", f));
+          return;
+        }
         if (!(f instanceof TFile) || f.extension !== "md") return;
         if (this._suppressEditorSync) return;
         if (this.isSuppressed(f.path)) return;
@@ -399,6 +385,8 @@ export default class DocmostPlugin extends Plugin {
         }
         if (f instanceof TFile && f.extension === "md") {
           this.enqueue(`rename-file ${oldPath} → ${f.path}`, () => this.onVaultRename(f, oldPath));
+        } else if (f instanceof TFile) {
+          this.enqueue(`rename-attachment ${oldPath} → ${f.path}`, () => this.onVaultOther("rename", f, oldPath));
         } else if (f instanceof TFolder) {
           this.enqueue(`rename-folder ${oldPath} → ${f.path}`, () => this.onVaultRenameFolder(f, oldPath));
         }
@@ -418,6 +406,8 @@ export default class DocmostPlugin extends Plugin {
           this.enqueue(`create-folder ${f.path}`, () => this.onVaultCreateFolder(f));
         } else if (f instanceof TFile && f.extension === "md") {
           this.enqueue(`create-file ${f.path}`, () => this.onVaultCreateFile(f));
+        } else if (f instanceof TFile) {
+          this.enqueue(`create-attachment ${f.path}`, () => this.onVaultOther("create", f));
         }
       }),
     );
@@ -436,6 +426,8 @@ export default class DocmostPlugin extends Plugin {
         }
         if (f instanceof TFile && f.extension === "md") {
           this.enqueue(`delete-file ${f.path}`, () => this.onVaultDeleteFile(f.path));
+        } else if (f instanceof TFile) {
+          this.enqueue(`delete-attachment ${f.path}`, () => this.onVaultOther("delete", f));
         } else if (f instanceof TFolder) {
           this.enqueue(`delete-folder ${f.path}`, () => this.onVaultDeleteFolder(f.path));
         }
@@ -582,6 +574,16 @@ export default class DocmostPlugin extends Plugin {
     if (!this.settings.authToken) return;
     await this.ensureSync();
     await this.ops().onDeleteFile(path);
+  }
+
+  private async onVaultOther(kind: "create" | "rename" | "delete" | "modify", f: TFile, oldPath?: string): Promise<void> {
+    if (!this.settings.authToken) return;
+    await this.ensureSync();
+    const ops = this.ops();
+    if (kind === "create") ops.onCreateOther(f);
+    else if (kind === "rename") ops.onRenameOther(f, oldPath!);
+    else if (kind === "delete") ops.onDeleteOther(f.path);
+    else await ops.onModifyOther(f);
   }
 
   private async onVaultDeleteFolder(path: string): Promise<void> {
@@ -1030,6 +1032,19 @@ export default class DocmostPlugin extends Plugin {
         mergeViaCollab(this.mergeCollab(), pageId, base, local, dirty),
       );
       await this._sync.load();
+      const attachments = new AttachmentManager({
+        app: this.app,
+        settings: this.settings,
+        api: () => this.api(),
+        suppress: (path) => {
+          this._suppressRemoteEcho.add(path);
+          this._seenPaths.add(path);
+          setTimeout(() => this._suppressRemoteEcho.delete(path), 1500);
+        },
+      });
+      await attachments.load();
+      // also installs it as the markdown converter's link resolver
+      this._sync.setAttachments(attachments);
       this.refreshTitleOverlays();
     } else {
       this._sync.setSocket(this.ensureSocket());
@@ -1232,7 +1247,35 @@ export default class DocmostPlugin extends Plugin {
     } else {
       content = await this.app.vault.cachedRead(file);
     }
-    this._activeSession.setMarkdown(content);
+    this.sendLive(file.path, content);
+  }
+
+  // Local text -> live document. Files the text references that are not on
+  // the server yet are uploaded FIRST, so the converter writes native embed
+  // nodes with server URLs (it resolves links synchronously).
+  private sendLive(filePath: string, content: string): void {
+    const session = this._activeSession;
+    if (!session) return;
+    const att = this._sync?.attachments;
+    const m = this._sync?.getMapping(filePath);
+    if (att && m) {
+      const ctx = { pageId: m.pageId, spaceId: m.spaceId, sourcePath: filePath };
+      if (att.needsUpload(content, ctx)) {
+        att
+          .prepareUploads(content, ctx)
+          .then(() => {
+            if (this._activeSession !== session) return;
+            const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+            const latest = view && view.file && view.file.path === filePath ? view.editor.getValue() : content;
+            session.setMarkdown(latest);
+            this.noteLiveSynced(filePath, latest);
+          })
+          .catch((e) => console.warn("[docmost-sync] upload before live edit failed", e));
+        return;
+      }
+    }
+    session.setMarkdown(content);
+    this.noteLiveSynced(filePath, content);
   }
 
   private applyRemoteToFile(filePath: string, md: string): void {

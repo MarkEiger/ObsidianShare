@@ -61,9 +61,42 @@ export type EmbedKind = "image" | "video" | "audio" | "pdf" | "attachment";
 
 export interface LinkResolver {
   toLocal(src: string, node: { type: string; attrs: Record<string, any> }): string;
-  toRemote(target: string, kind: EmbedKind): string | { src: string; attrs?: Record<string, any> };
+  // `type` overrides the node type guessed from the extension.
+  toRemote(target: string, kind: EmbedKind): string | { src: string; attrs?: Record<string, any>; type?: EmbedKind };
   pageToLink?(pageId: string, label: string): string;
   linkToPage?(target: string): { pageId: string; label?: string; slugId?: string } | null;
+  // optional: plain link hrefs ([text](href)) and non-page [[wikilinks]].
+  // hrefToLocal maps a stored href to what is written in markdown;
+  // hrefToRemote maps a markdown href/wikilink target to the stored href,
+  // or null to leave it alone (a wikilink then stays plain text).
+  hrefToLocal?(href: string): string;
+  hrefToRemote?(target: string): string | null;
+}
+
+// Which page a conversion is for. Set synchronously around a conversion
+// (CollabSession, api.ts) so a resolver can place downloads in the right
+// space and resolve relative links without extra parameters.
+export interface ResolveContext {
+  pageId?: string;
+  spaceId?: string;
+  sourcePath?: string;
+}
+
+let resolveCtx: ResolveContext = {};
+
+export function withResolveContext<T>(ctx: ResolveContext, fn: () => T): T {
+  const prev = resolveCtx;
+  // a different page never inherits the outer page's paths
+  resolveCtx = ctx.pageId && ctx.pageId !== prev.pageId ? { ...ctx } : { ...prev, ...ctx };
+  try {
+    return fn();
+  } finally {
+    resolveCtx = prev;
+  }
+}
+
+export function getResolveContext(): ResolveContext {
+  return resolveCtx;
 }
 
 const identityResolver: LinkResolver = {
@@ -453,8 +486,10 @@ function serializeInline(el: Y.XmlElement, mode: InlineMode, level: number): Inl
         return ["<sub>", "</sub>"];
       case "superscript":
         return ["<sup>", "</sup>"];
-      case "link":
-        return ["[", "](" + destination(String(val)) + ")"];
+      case "link": {
+        const href = String(val);
+        return ["[", "](" + destination(resolver.hrefToLocal ? resolver.hrefToLocal(href) : href) + ")"];
+      }
       default:
         return ["", ""];
     }
@@ -1118,6 +1153,7 @@ const DELIM_ROW_RE = /^ *\|? *:?-+:? *(\| *:?-+:? *)*\|? *$/;
 const DIV_PH_RE = /^<div data-docmost="([^"]*)">(.*)<\/div>\s*$/;
 const EMBED_LINE_RE = /^ {0,3}!\[([^\]\n]*)\]\((<[^>\n]*>|[^)\s]*)(?:\s+"[^"]*")?\)\s*$/;
 const WIKI_EMBED_LINE_RE = /^ {0,3}!\[\[([^\]\n]+)\]\]\s*$/;
+const FILE_LINK_LINE_RE = /^ {0,3}(?:\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]|\[([^\]\n]*)\]\((<[^>\n]*>|[^)\s]*)\))\s*$/;
 
 function startsBlock(line: string, next?: string): boolean {
   if (FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)) return true;
@@ -1253,6 +1289,20 @@ function parseBlocks(lines: string[]): PMNode[] {
       out.push(embedNode(target, alt));
       i++;
       continue;
+    }
+
+    // A line that is only a link to a FILE the resolver knows ([[x.pdf]],
+    // [name](x.pdf)) becomes a native embed (attachment card), like
+    // Docmost's own file links. Page links and URLs stay text.
+    const fl = resolver.hrefToRemote ? line.match(FILE_LINK_LINE_RE) : null;
+    if (fl) {
+      const target = fl[1] !== undefined ? fl[1].trim() : fl[4].startsWith("<") ? fl[4].slice(1, -1) : fl[4];
+      const label = (fl[1] !== undefined ? fl[2] : fl[3]) ?? "";
+      if (target && resolver.hrefToRemote!(target)) {
+        out.push(embedNode(target, label));
+        i++;
+        continue;
+      }
     }
 
     // blockquote / callout / details
@@ -1406,8 +1456,9 @@ function embedNode(target: string, altRaw: string): PMNode {
     alt = wm[1];
     width = parseInt(wm[2], 10);
   }
-  const kind = embedKind(target);
-  const r = resolver.toRemote(target, kind);
+  const guessed = embedKind(target);
+  const r = resolver.toRemote(target, guessed);
+  const kind: EmbedKind = (typeof r !== "string" && r.type) || guessed;
   const src = typeof r === "string" ? r : r.src;
   const extra = typeof r === "string" ? {} : r.attrs ?? {};
   const attrs: Record<string, any> = {};
@@ -1713,6 +1764,13 @@ function parseInline(s: string, mode: InlineMode | "para", marks: PMMark[] = [])
           i = end + 2;
           continue;
         }
+        const fileHref = resolver.hrefToRemote ? resolver.hrefToRemote(target.trim()) : null;
+        if (fileHref) {
+          const label = labelParts.join("|") || target.trim();
+          pushNodes(parseInline(label, mode, addMark(marks, { type: "link", attrs: { href: fileHref } })));
+          i = end + 2;
+          continue;
+        }
         buf += "[[" + inner + "]]";
         i = end + 2;
         continue;
@@ -1721,7 +1779,8 @@ function parseInline(s: string, mode: InlineMode | "para", marks: PMMark[] = [])
     if (ch === "[") {
       const link = matchLink(s, i);
       if (link) {
-        pushNodes(parseInline(link.text, mode, addMark(marks, { type: "link", attrs: { href: link.href } })));
+        const href = (resolver.hrefToRemote && resolver.hrefToRemote(link.href)) || link.href;
+        pushNodes(parseInline(link.text, mode, addMark(marks, { type: "link", attrs: { href } })));
         i = link.end;
         continue;
       }
