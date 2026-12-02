@@ -5,6 +5,7 @@ import { summary } from "./harness";
 
 async function main() {
   const suites: Array<[string, () => Promise<{ run: () => Promise<void> }>]> = [
+    ["markdown", () => import("./unit-markdown")],
     ["api", () => import("./e2e-api")],
     ["socket", () => import("./e2e-socket")],
     ["sync", () => import("./e2e-sync")],

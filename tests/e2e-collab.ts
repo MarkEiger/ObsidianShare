@@ -96,16 +96,16 @@ export async function run(): Promise<void> {
     }
   });
 
-  await test("block-level positions degrade to block start, not null", () => {
+  await test("list positions map exactly (not to the block start)", () => {
     const doc = new Y.Doc();
     const frag = doc.getXmlFragment("default");
     doc.transact(() => frag.insert(0, markdownToNodes(SAMPLE)));
     const md = fragmentToMarkdown(frag);
-    // a position inside the bullet list maps to the list block's start
-    const pos = mdOffsetToYPosition(frag, md.indexOf("item two") + 3);
+    const probe = md.indexOf("item two") + 3;
+    const pos = mdOffsetToYPosition(frag, probe);
     assert(pos, "list position resolved");
     const back = yPositionToMdOffset(frag, pos!.type, pos!.index);
-    assertEq(back, md.indexOf("- item one"), "degrades to list block start");
+    assertEq(back, probe, "exact offset inside list item");
   });
 
   suite("collab: live sessions");
@@ -189,6 +189,127 @@ export async function run(): Promise<void> {
       assert(p.content.includes("# Title"), "heading survived server serialization");
       assert(p.content.includes("- item one"), "list survived");
       assert(p.content.includes("const x = 1;"), "code survived");
+    });
+
+    // ---- formatting: a page authored natively in Docmost (HTML import is
+    // exactly what the web editor would store), one Obsidian session (C) and
+    // one session standing in for a Docmost web user (D, raw Yjs edits).
+    const FORMATTED_HTML =
+      `<h2>Head</h2><p>plain <strong>bold</strong> <em>it</em> and <a href="https://x.com">lnk</a> <mark>hl</mark></p>` +
+      `<ul data-type="taskList"><li data-type="taskItem" data-checked="true"><label><input type="checkbox" checked></label><div><p>done</p></div></li></ul>` +
+      `<table><tbody><tr><th><p>A</p></th><th><p>B</p></th></tr><tr><td><p>1</p></td><td><p>2</p></td></tr></tbody></table>` +
+      `<div data-type="callout" data-callout-type="warning"><p>careful</p></div>` +
+      `<p>inline <span data-type="mathInline" data-katex="true">x^2</span> math</p>`;
+    const fmtRes = await (api as any).request("/pages/create", {
+      spaceId: space.id,
+      title: "Formatted",
+      content: FORMATTED_HTML,
+      format: "html",
+    });
+    const fmtPage = fmtRes?.data ?? fmtRes;
+    const sessionC = await clientA.open(fmtPage.id, { onRemoteMarkdown: () => {}, onStatus: () => {} });
+    const sessionD = await clientB.open(fmtPage.id, { onRemoteMarkdown: () => {}, onStatus: () => {} });
+    await waitSynced(sessionC);
+    await waitSynced(sessionD);
+
+    const findText = (s: CollabSession, needle: string): { t: Y.XmlText; idx: number; para: Y.XmlElement } => {
+      let hit: any = null;
+      const walk = (n: any) => {
+        if (hit) return;
+        if (n instanceof Y.XmlText) {
+          // toString() would include <bold>…</bold> tags; use the plain text
+          const plain = (n.toDelta() as any[]).map((op) => (typeof op.insert === "string" ? op.insert : "")).join("");
+          const i = plain.indexOf(needle);
+          if (i >= 0) hit = { t: n, idx: i, para: n.parent };
+          return;
+        }
+        for (let k = 0; k < n.length; k++) walk(n.get(k));
+      };
+      walk(s.fragment);
+      assert(hit, `found ${JSON.stringify(needle)}`);
+      return hit;
+    };
+
+    await test("formatting: Docmost page renders as Obsidian markdown", async () => {
+      await eventually(() => assert(sessionC.getMarkdown().includes("## Head"), "synced"));
+      const md = sessionC.getMarkdown();
+      for (const want of [
+        "## Head",
+        "plain **bold** *it* and [lnk](https://x.com) ==hl==",
+        "- [x] done",
+        "| A | B |\n| --- | --- |\n| 1 | 2 |",
+        "> [!warning]\n> careful",
+        "inline $x^2$ math",
+      ])
+        assert(md.includes(want), `md has ${JSON.stringify(want)}\n${md}`);
+    });
+
+    await test("formatting: Obsidian word edit keeps Docmost marks and node ids", async () => {
+      const before = findText(sessionD, "plain");
+      const paraId = before.para.getAttribute("id");
+      const md = sessionC.getMarkdown().replace("plain **bold**", "plainly **bold**");
+      sessionC.setMarkdown(md);
+      await eventually(() => assert(sessionD.getMarkdown().includes("plainly **bold**"), "D got the edit"));
+      const after = findText(sessionD, "plainly");
+      assertEq(after.para.getAttribute("id"), paraId, "paragraph id unchanged (patched in place)");
+      const delta = after.t.toDelta() as any[];
+      assert(delta.some((op) => op.insert === "bold" && op.attributes?.bold), "bold mark intact");
+      assert(
+        delta.some((op) => op.insert === "lnk" && op.attributes?.link?.target === "_blank"),
+        "link keeps Docmost's extra attrs",
+      );
+    });
+
+    await test("formatting: Docmost-side bold shows up as ** in Obsidian", async () => {
+      const { t, idx } = findText(sessionD, "math");
+      sessionD.doc.transact(() => t.format(idx, 4, { bold: {} }));
+      await eventually(() => assert(sessionC.getMarkdown().includes("inline $x^2$ **math**"), "C sees **math**"));
+    });
+
+    await test("formatting: Docmost caret inside formatted text maps to the right md offset", async () => {
+      let peers: RemotePeer[] = [];
+      const unsub = sessionC.onPeers((p) => (peers = p));
+      const { t, idx } = findText(sessionD, "bold");
+      const rel = Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(t, idx + 2));
+      sessionD.awareness.setLocalStateField("user", { name: "Web", color: "#123456" });
+      sessionD.awareness.setLocalStateField("cursor", { anchor: rel, head: rel });
+      const md = sessionC.getMarkdown();
+      const want = md.indexOf("**bold**") + 2 + 2;
+      await eventually(() => {
+        const w = peers.find((p) => p.name === "Web");
+        assert(w, "peer visible");
+        assertEq(w!.head, want, "offset accounts for the ** markup");
+      });
+      sessionD.awareness.setLocalStateField("cursor", null);
+      unsub();
+    });
+
+    await test("formatting: REST pull equals the live markdown", async () => {
+      await eventually(
+        async () => {
+          const p = await api.getPageMarkdown(fmtPage.id);
+          assertEq(p.content, sessionC.getMarkdown(), "REST == live");
+        },
+        25000,
+        1000,
+      );
+    });
+
+    await test("formatting: REST push of markdown stores native nodes", async () => {
+      const page2 = await api.createPage({
+        spaceId: space.id,
+        title: "Pushed",
+        content: "# T\n\n- [ ] task\n\n> [!danger]\n> boom\n\n**b** ==h==",
+      });
+      const info = await (api as any).request("/pages/info", { pageId: page2.id, format: "json" });
+      const doc = (info?.data ?? info).content;
+      assertEq(
+        doc.content.map((n: any) => n.type).filter((t: string) => t !== "paragraph" || true).slice(0, 4),
+        ["heading", "taskList", "callout", "paragraph"],
+        "native node types",
+      );
+      const md = (await api.getPageMarkdown(page2.id)).content;
+      assertEq(md, "# T\n\n- [ ] task\n\n> [!danger]\n> boom\n\n**b** ==h==", "round trip via REST");
     });
 
     await test("awareness: peer cursor is visible with name, color and md offset", async () => {

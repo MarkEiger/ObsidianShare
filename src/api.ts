@@ -1,5 +1,6 @@
 import { requestUrl, RequestUrlParam } from "obsidian";
 import { Page, Space } from "./types";
+import { markdownToPmDoc, pmDocToMarkdown } from "./markdown";
 
 type Paginated<T> =
   | T[]
@@ -157,10 +158,17 @@ export class DocmostApi {
     return unwrapList<Page>(r);
   }
 
+  // Content travels as native ProseMirror JSON and is converted with the
+  // same converter as the live (Yjs) path, so a REST pull and a live session
+  // always produce identical markdown (the server's own markdown export
+  // differs: ":::callout" blocks, no ==highlight==, etc.).
   async getPageMarkdown(pageId: string): Promise<Page & { content: string }> {
-    const r = await this.request<any>("/pages/info", { pageId, format: "markdown" });
-    const page = unwrapItem<Page & { content?: string }>(r);
-    return { ...page, content: typeof page.content === "string" ? page.content : "" } as Page & { content: string };
+    const r = await this.request<any>("/pages/info", { pageId, format: "json" });
+    const page = unwrapItem<Page & { content?: any }>(r);
+    let content = "";
+    if (typeof page.content === "string") content = page.content;
+    else if (page.content && typeof page.content === "object") content = pmDocToMarkdown(page.content);
+    return { ...page, content } as Page & { content: string };
   }
 
   async createPage(opts: {
@@ -173,8 +181,7 @@ export class DocmostApi {
       spaceId: opts.spaceId,
       title: opts.title,
       parentPageId: opts.parentPageId,
-      content: opts.content ?? "",
-      format: "markdown",
+      ...(opts.content ? { content: markdownToPmDoc(opts.content), format: "json" } : {}),
     });
     return unwrapItem<Page>(r);
   }
@@ -200,8 +207,8 @@ export class DocmostApi {
     const r = await this.request<any>("/pages/update", {
       pageId,
       title,
-      content,
-      format: "markdown",
+      content: markdownToPmDoc(content),
+      format: "json",
       operation: "replace",
     });
     return unwrapItem<Page>(r);
