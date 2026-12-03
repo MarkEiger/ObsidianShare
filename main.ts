@@ -821,6 +821,14 @@ export default class DocmostPlugin extends Plugin {
         const root = (view?.containerEl ?? view?.contentEl ?? (leaf as any).containerEl) as HTMLElement | undefined;
         if (file instanceof TFile && root && root.contains(el)) found = file;
       });
+      // Fallback: a Properties/frontmatter block can nest the inline title so
+      // the containment walk misses it. The inline title the user clicked is
+      // the active markdown view's, so use that rather than leave them editing
+      // the raw uuid.
+      if (!found) {
+        const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+        if (active?.file instanceof TFile) found = active.file;
+      }
       return found;
     };
 
@@ -873,6 +881,9 @@ export default class DocmostPlugin extends Plugin {
       }
       m.title = newTitle;
       await this._sync!.save();
+      // Keep the file's alias frontmatter in step with the new title so
+      // [[NewTitle]] resolves (body is untouched, so no churn).
+      await this._sync!.refreshAlias(file, m).catch(() => {});
       this.refreshTitleOverlays();
       try {
         const updated = await this.api().updatePageTitle(m.pageId, newTitle);

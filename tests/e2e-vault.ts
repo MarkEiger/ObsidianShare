@@ -172,6 +172,9 @@ export async function run(): Promise<void> {
         assert(plugin.app.vault.files.has(`Docs/${plain.id}.md`), "disk name restored to id");
         assert(!plugin.app.vault.files.has("Docs/My Plain Title.md"), "typed name not left behind");
         assertEq(plugin.engine.getMapping(`Docs/${plain.id}.md`)?.title, "My Plain Title", "mapping title");
+        // the alias frontmatter follows the new title so [[My Plain Title]] resolves
+        const txt = plugin.app.vault.files.get(`Docs/${plain.id}.md`) ?? "";
+        assert(/aliases:\s*\n\s*-\s*"My Plain Title"/.test(txt), "alias frontmatter refreshed to new title");
       });
 
       await test("folder rename pushes title and restores {id} on disk", async () => {

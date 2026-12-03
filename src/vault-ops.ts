@@ -78,6 +78,9 @@ export class VaultOps {
     } catch (e: any) {
       new Notice(`Docmost: retitle failed — ${e?.message ?? e}`);
     }
+    // Track where the file ends up so we can refresh its alias frontmatter
+    // from the new title (so [[NewTitle]] resolves). Folders carry no alias.
+    let finalPath = af.path;
     if (stripMd(oldBase) === m.pageId) {
       const dir = dirOf(af.path);
       const restore = normalizePath((dir ? dir + "/" : "") + m.pageId + (isFolder ? "" : ".md"));
@@ -87,11 +90,16 @@ export class VaultOps {
         else this.engine.renameMapping(af.path, restore);
         try {
           await this.app.fileManager.renameFile(af, restore);
+          finalPath = restore;
         } catch {
           if (isFolder) this.engine.renameFolder(restore, af.path);
           else this.engine.renameMapping(restore, af.path);
         }
       }
+    }
+    if (!isFolder) {
+      const tf = this.app.vault.getAbstractFileByPath(finalPath);
+      if (tf instanceof TFile) await this.engine.refreshAlias(tf, m).catch(() => {});
     }
     this.host.refreshOverlays?.();
   }
