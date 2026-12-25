@@ -17,6 +17,7 @@ import {
   yPositionToMdOffset,
 } from "../src/markdown";
 import { splitFrontmatter, bodyOf, withAlias } from "../src/frontmatter";
+import { AttachmentManager, parseFileUrl } from "../src/attachments";
 import { suite, test, assert, assertEq, summary } from "./harness";
 
 function docFrom(nodes: PMNode[]): { doc: Y.Doc; frag: Y.XmlFragment } {
@@ -215,7 +216,7 @@ export async function run(): Promise<void> {
   });
 
   await test("callout aliases map to Docmost types", () => {
-    for (const [o, d] of [["note", "info"], ["tip", "success"], ["caution", "warning"], ["bug", "danger"], ["whatever", "info"]]) {
+    for (const [o, d] of [["note", "note"], ["tip", "success"], ["caution", "warning"], ["bug", "danger"], ["whatever", "info"]]) {
       assertEq(parseMarkdown(`> [!${o}]\n> x`)[0].attrs?.type, d, o);
     }
   });
@@ -315,13 +316,41 @@ export async function run(): Promise<void> {
     assert(frag.get(0) === first && frag.get(2) === last, "same Y elements reused");
   });
 
-  await test("empty Docmost spacing paragraphs survive Obsidian edits", () => {
+  await test("empty Docmost paragraphs are blank lines in Obsidian, and survive edits", () => {
     const { frag } = docFrom([p(t("a")), { type: "paragraph" }, p(t("b")), { type: "paragraph" }]);
-    assertEq(fragmentToMarkdown(frag), "a\n\nb", "empties invisible");
-    applyMarkdown(frag, "a\n\nb!");
-    assertEq(frag.length, 4, "still 4 blocks");
+    // (between blocks one extra blank line each; at the end one newline each,
+    // as Obsidian's editor shows `b\n` as "b" and an empty line)
+    assertEq(fragmentToMarkdown(frag), "a\n\n\nb\n", "one extra blank line per empty paragraph");
+    applyMarkdown(frag, "a\n\n\nb!\n");
     assertEq(fragmentToPm(frag).content!.map((n) => n.type), ["paragraph", "paragraph", "paragraph", "paragraph"], "types");
-    assertEq(fragmentToMarkdown(frag), "a\n\nb!", "md");
+    assertEq(fragmentToMarkdown(frag), "a\n\n\nb!\n", "md");
+  });
+
+  await test("blank lines: Obsidian <-> Docmost empty paragraphs, exact both ways", () => {
+    const shape = (md: string) => parseMarkdown(md).map((n) => (n.type === "paragraph" && !n.content?.length ? "E" : n.type[0]));
+    // what a Docmost user sees (E = empty paragraph) for what Obsidian shows
+    const cases: Array<[string, string[]]> = [
+      ["a\n\nb", ["p", "p"]],
+      ["a\n\n\nb", ["p", "E", "p"]],
+      ["a\n\n\n\n\nasd", ["p", "E", "E", "E", "p"]],
+      ["\n# Intro\n\nx", ["E", "h", "p"]],
+      ["a\n", ["p", "E"]], // Obsidian shows "a" and an empty line
+      ["a\n\n", ["p", "E", "E"]],
+      ["- a\n\n\n- b", ["b", "E", "b"]],
+      ["```\nx\n\n\ny\n```\n\n\nz", ["c", "E", "p"]],
+    ];
+    for (const [md, want] of cases) {
+      assertEq(shape(md), want, `shape of ${JSON.stringify(md)}`);
+      assertEq(mdRoundTrip(md), md, `round trip ${JSON.stringify(md)}`);
+    }
+    // a Docmost-made page: [E, a, E, E, E, asd] -> exact blank lines, no churn
+    const { doc, frag } = docFrom([{ type: "paragraph" }, p(t("a")), { type: "paragraph" }, { type: "paragraph" }, { type: "paragraph" }, p(t("asd"))]);
+    const md = fragmentToMarkdown(frag);
+    assertEq(md, "\na\n\n\n\n\nasd", "docmost spacing visible in obsidian");
+    assertEq(countUpdates(doc, () => applyMarkdown(frag, md)), 0, "no churn");
+    // Obsidian user deletes one blank line -> exactly one empty paragraph goes
+    applyMarkdown(frag, "\na\n\n\n\nasd");
+    assertEq(fragmentToPm(frag).content!.length, 5, "one empty paragraph removed");
   });
 
   await test("editing a list item patches only that item", () => {
@@ -580,6 +609,175 @@ export async function run(): Promise<void> {
   await test("empty/Untitled produces no alias block", () => {
     assertEq(withAlias("plain body", ""), "plain body", "no title → no fm");
     assertEq(withAlias("plain body", "   "), "plain body", "blank title → no fm");
+  });
+
+  suite("regressions: lossless round trip");
+
+  await test("tabs inside code fences and $$ math survive a push", () => {
+    const code = "all:\n\tgcc -o x x.c\n\tstrip x";
+    const { frag } = docFrom([
+      { type: "codeBlock", attrs: { language: "make" }, content: [{ type: "text", text: code }] },
+      { type: "mathBlock", attrs: { text: "a\n\tb" } },
+      { type: "bulletList", content: [{ type: "listItem", content: [p(t("i")), { type: "codeBlock", content: [{ type: "text", text: "func f() {\n\treturn\n}" }] }] }] },
+    ]);
+    const md = fragmentToMarkdown(frag);
+    const nodes = parseMarkdown(md);
+    assertEq(nodes[0].content![0].text, code, "fence body keeps tabs");
+    assertEq(nodes[1].attrs?.text, "a\n\tb", "math body keeps tabs");
+    assertEq(nodes[2].content![0].content![1].content![0].text, "func f() {\n\treturn\n}", "code in list keeps tabs");
+    assertEq(countUpdates(frag.doc!, () => applyMarkdown(frag, md)), 0, "no churn");
+    // tab-indented Obsidian lists still nest
+    const nested = parseMarkdown("- a\n\t- b\n\t\t- c");
+    assertEq(nested[0].content![0].content![1].content![0].content![1].type, "bulletList", "tab nesting");
+  });
+
+  await test("file URLs with parentheses in the name are recognized", () => {
+    assertEq(
+      parseFileUrl("/api/files/0195f3a2-1111-7222-8333-444455556666/Screenshot_(2).png"),
+      { id: "0195f3a2-1111-7222-8333-444455556666", fileName: "Screenshot_(2).png" },
+      "raw parens",
+    );
+    assertEq(
+      parseFileUrl("https://h.example/api/files/0195F3A2-1111-7222-8333-444455556666/Screenshot_%282%29.png?jwt=x")?.fileName,
+      "Screenshot_(2).png",
+      "encoded parens + query",
+    );
+    const mgr: any = new AttachmentManager({ app: {} as any, settings: {} as any, api: () => ({}) as any, suppress: () => {} });
+    assertEq(
+      mgr.srcOf({ attachmentId: "0195f3a2-1111-7222-8333-444455556666", fileName: "a (2).png" }),
+      "/api/files/0195f3a2-1111-7222-8333-444455556666/a%20%282%29.png",
+      "srcOf encodes parens",
+    );
+  });
+
+  await test("swapping an embed's file replaces the node (new attachmentId)", () => {
+    const A = "0195f3a2-1111-7222-8333-44445555aaaa";
+    const B = "0195f3a2-1111-7222-8333-44445555bbbb";
+    setLinkResolver({
+      toLocal: (src) => src.replace(/^\/api\/files\/[^/]+\//, ""),
+      toRemote: (target) => {
+        const id = target === "a.png" ? A : B;
+        return { src: `/api/files/${id}/${target}`, attrs: { attachmentId: id, size: 7 } };
+      },
+    });
+    try {
+      const { frag } = docFrom([{ type: "image", attrs: { src: `/api/files/${A}/a.png`, alt: "x", attachmentId: A, size: 1 } }]);
+      applyMarkdown(frag, "![x](b.png)");
+      const a = (frag.get(0) as Y.XmlElement).getAttributes() as any;
+      assertEq([a.src, a.attachmentId, a.size], [`/api/files/${B}/b.png`, B, 7], "new file's attrs");
+      assertEq(fragmentToMarkdown(frag), "![x](b.png)", "serializes to the new file");
+      // same file, new alt: still patched in place
+      const { frag: f2 } = docFrom([{ type: "image", attrs: { src: `/api/files/${A}/a.png`, alt: "x", attachmentId: A, width: "100%" } }]);
+      applyMarkdown(f2, "![y](a.png)");
+      const a2 = (f2.get(0) as Y.XmlElement).getAttributes() as any;
+      assertEq([a2.alt, a2.width], ["y", "100%"], "same file patched");
+    } finally {
+      setLinkResolver(null);
+    }
+  });
+
+  await test("Docmost callout types default/note/info round-trip as themselves", () => {
+    for (const type of ["default", "info", "note", "success", "warning", "danger"]) {
+      const { frag } = docFrom([{ type: "callout", attrs: { type }, content: [p(t("x"))] }]);
+      const md = fragmentToMarkdown(frag);
+      assertEq(parseMarkdown(md)[0].attrs?.type, type, type);
+    }
+  });
+
+  await test("a body starting with a horizontal rule is not frontmatter", () => {
+    const body = "---\n\nIntro\n\n---\n\nRest";
+    assertEq(bodyOf(body), body, "HR ... HR kept in the body");
+    assertEq(bodyOf("---\n\n---\n\nRest"), "---\n\n---\n\nRest", "two rules kept");
+    assertEq(bodyOf("---\ntags: [a]\nlist:\n  - x\n- y\n---\nbody"), "body", "real YAML still split");
+    assertEq(bodyOf(withAlias(body, "Title")), body, "aliasing an HR-led body keeps it");
+  });
+
+  await test("two same-kind lists split by an empty paragraph stay separate", () => {
+    const li = (s: string): PMNode => ({ type: "listItem", content: [p(t(s))] });
+    for (const type of ["orderedList", "bulletList"]) {
+      const attrs = type === "orderedList" ? { start: 1 } : undefined;
+      const { doc, frag } = docFrom([
+        { type, attrs, content: [li("a")] },
+        { type: "paragraph" },
+        { type, attrs, content: [li("b")] },
+      ]);
+      const md = fragmentToMarkdown(frag);
+      assertEq(parseMarkdown(md).map((n) => n.type), [type, "paragraph", type], `${type} parses as two lists + the empty paragraph`);
+      assertEq(countUpdates(doc, () => applyMarkdown(frag, md)), 0, `${type} no churn`);
+      applyMarkdown(frag, md.replace("b", "bee"));
+      assertEq(fragmentToPm(frag).content!.map((n) => n.type), [type, "paragraph", type], `${type} structure kept after edit`);
+      assertEq(mdRoundTrip(md), md, `${type} md fixed point`);
+    }
+    // adjacent (no spacer) lists, and inside a blockquote
+    const { frag } = docFrom([
+      { type: "blockquote", content: [{ type: "bulletList", content: [li("a")] }, { type: "bulletList", content: [li("b")] }] },
+    ]);
+    const md = fragmentToMarkdown(frag);
+    assertEq(parseMarkdown(md)[0].content!.map((n) => n.type), ["bulletList", "bulletList"], "nested split");
+  });
+
+  await test("![[Note]] transclusions are not attachment cards and round-trip exactly", () => {
+    const UUID = "0195f3a2-1111-7222-8333-444455556666";
+    setLinkResolver({
+      toLocal: (s) => s,
+      toRemote: (s) => s,
+      pageToLink: (id) => (id === UUID ? "Other Note" : id),
+      linkToPage: (target) => (target === "Other Note" ? { pageId: UUID, label: "Other Note" } : null),
+    });
+    try {
+      for (const md of ["![[Other Note]]", "![[Other Note#Section]]", "![[file.md]]", "![[Unknown Page]]", "a\n\n![[Other Note|alias]]\n\nb"]) {
+        const nodes = parseMarkdown(md);
+        assert(!nodes.some((n) => ["attachment", "image", "pdf", "video", "audio"].includes(n.type)), `no embed for ${md}`);
+        assertEq(mdRoundTrip(md), md, `round trip ${md}`);
+      }
+      assertEq(parseMarkdown("![[pic.png]]")[0].type, "image", "file embeds still embed");
+    } finally {
+      setLinkResolver(null);
+    }
+  });
+
+  await test("ensureFilesPage: transient errors rethrow, existing page reused", async () => {
+    const calls: string[] = [];
+    let infoErr: Error | null = new Error("Docmost POST /pages/info -> 500: boom");
+    const api = {
+      getPageMarkdown: async (id: string) => {
+        calls.push("info " + id);
+        if (infoErr) throw infoErr;
+        return { id };
+      },
+      sidebarPages: async () => [
+        { id: "child", title: "Files", parentPageId: "x", spaceId: "s" },
+        { id: "existing", title: "Files", parentPageId: null, spaceId: "s" },
+      ],
+      createPage: async () => {
+        calls.push("create");
+        return { id: "new" };
+      },
+    };
+    const app = { vault: { adapter: { exists: async () => true, mkdir: async () => {}, write: async () => {} } } };
+    const mgr: any = new AttachmentManager({
+      app: app as any,
+      settings: { unreferencedPageTitle: "Files" } as any,
+      api: () => api as any,
+      suppress: () => {},
+    });
+    const space = { spaceId: "s", folder: "S", enabled: true };
+    mgr.state.filesPages.s = "old";
+    let threw = false;
+    try {
+      await mgr.ensureFilesPage(space);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "transient error rethrown");
+    assertEq(mgr.state.filesPages.s, "old", "record kept on transient error");
+    infoErr = new Error("Docmost POST /pages/info -> 404: not found");
+    assertEq(await mgr.ensureFilesPage(space), "existing", "404 → reuse existing root page");
+    assertEq(mgr.state.filesPages.s, "existing", "record updated");
+    // second device: no record at all
+    delete mgr.state.filesPages.s;
+    assertEq(await mgr.ensureFilesPage(space), "existing", "no record → reuse");
+    assert(!calls.includes("create"), "never created a duplicate");
   });
 
   suite("markdown: randomized documents");

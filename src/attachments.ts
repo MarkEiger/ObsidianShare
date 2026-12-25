@@ -119,8 +119,9 @@ const MIME: Record<string, string> = {
 };
 
 // "/api/files/<uuid>/<name>" optionally absolute and/or "public/"; query
-// strings (?jwt=…) are dropped.
-const FILE_URL_RE = /^(?:https?:\/\/[^/\s)]+)?\/api\/files\/(?:public\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^\s)?#]+)(?:[?#][^\s)]*)?$/i;
+// strings (?jwt=…) are dropped. The name may contain "(" / ")"
+// ("Screenshot_(2).png"): the pattern is anchored, so nothing follows it.
+const FILE_URL_RE = /^(?:https?:\/\/[^/\s)]+)?\/api\/files\/(?:public\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^\s?#]+)(?:[?#]\S*)?$/i;
 
 export function parseFileUrl(src: string): { id: string; fileName: string } | null {
   const m = src.trim().match(FILE_URL_RE);
@@ -145,12 +146,15 @@ export function mimeFor(name: string): string {
   return MIME[extOf(name)] ?? "application/octet-stream";
 }
 
+// One path segment, percent-encoded including "(" and ")" (which
+// encodeURIComponent leaves alone but which end a markdown link target).
+export function encodeSegment(seg: string): string {
+  return encodeURIComponent(seg).replace(/[()]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
 // Vault path → markdown link target (Obsidian decodes %XX).
 export function encodeTarget(path: string): string {
-  return path
-    .split("/")
-    .map((seg) => encodeURIComponent(seg).replace(/[()]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()))
-    .join("/");
+  return path.split("/").map(encodeSegment).join("/");
 }
 
 function decodeTarget(t: string): string {
@@ -440,7 +444,7 @@ export class AttachmentManager implements LinkResolver {
   }
 
   private srcOf(r: AttachmentRemote): string {
-    return `/api/files/${r.attachmentId}/${encodeURIComponent(r.fileName)}`;
+    return `/api/files/${r.attachmentId}/${encodeSegment(r.fileName)}`;
   }
 
   // ---- download -----------------------------------------------------------
@@ -470,7 +474,7 @@ export class AttachmentManager implements LinkResolver {
     const spaceId = ctx.spaceId ?? info?.spaceId ?? this.ctxSpaceId(ctx);
     let path = known?.path ?? forcedPath ?? (spaceId ? this.planPath(spaceId, id, name) : null);
     if (!path) return null;
-    const data = await api.downloadFile(`/api/files/${id}/${encodeURIComponent(name)}`);
+    const data = await api.downloadFile(`/api/files/${id}/${encodeSegment(name)}`);
 
     const existing = this.app.vault.getAbstractFileByPath(path);
     if (existing instanceof TFile && !known) {
@@ -633,7 +637,9 @@ export class AttachmentManager implements LinkResolver {
     return {
       toLocal: (src, node) => {
         const f = parseFileUrl(src);
-        const id = ((node.attrs?.attachmentId as string | undefined) || f?.id || "").toLowerCase();
+        // the src names the file; attachmentId may be stale (e.g. a node
+        // whose src was swapped), so it only counts when the src has no id
+        const id = (f?.id || (node.attrs?.attachmentId as string | undefined) || "").toLowerCase();
         if (id && EMBED_TYPES.has(node.type)) {
           const types = (this.state.nodeTypes ??= {});
           if (types[id] !== node.type) {
@@ -705,7 +711,8 @@ export class AttachmentManager implements LinkResolver {
     if (!this.enabled) return src;
     const f = parseFileUrl(src);
     if (!f || !this.sameServer(src)) return src;
-    const id = (attrs?.attachmentId as string | undefined)?.toLowerCase() || f.id;
+    // the src's id wins over a disagreeing (stale) attrs.attachmentId
+    const id = f.id;
     const known = this.findByAttachmentId(id);
     if (known) {
       if (!(this.app.vault.getAbstractFileByPath(known.path) instanceof TFile)) {
@@ -939,17 +946,29 @@ export class AttachmentManager implements LinkResolver {
   }
 
   private async ensureFilesPage(space: SpaceMapping): Promise<string> {
+    const api = this.host.api();
     const known = this.state.filesPages[space.spaceId];
     if (known) {
       try {
-        await this.host.api().getPageMarkdown(known);
+        await api.getPageMarkdown(known);
         return known;
-      } catch {
+      } catch (e: any) {
+        // only a definite "gone" drops the record; a transient failure
+        // (network, 5xx) must not create a second "Files" page
+        if (!/-> (403|404)\b/.test(String(e?.message ?? e))) throw e;
         delete this.state.filesPages[space.spaceId];
+        await this.save();
       }
     }
     const title = this.settings.unreferencedPageTitle || "Files";
-    const p = await this.host.api().createPage({ spaceId: space.spaceId, title, content: "" });
+    // another device (or a lost state file) may have created it already
+    const existing = (await api.sidebarPages(space.spaceId)).find((p) => !p.parentPageId && p.title === title);
+    if (existing && existing.id !== known) {
+      this.state.filesPages[space.spaceId] = existing.id;
+      await this.save();
+      return existing.id;
+    }
+    const p = await api.createPage({ spaceId: space.spaceId, title, content: "" });
     this.state.filesPages[space.spaceId] = p.id;
     await this.save();
     try {

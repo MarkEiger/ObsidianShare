@@ -159,6 +159,93 @@ export async function run(): Promise<void> {
       assert(!app.vault.files.has("Docs/Doomed.md"), "victim swept after remote delete");
     });
 
+    suite("sync: pull never destroys local work");
+
+    await test("a local-only note in the space folder is pushed, not swept", async () => {
+      await app.vault.create("Docs/Offline Note.md", "written offline");
+      await engine.pullSpace(space.id, "Docs");
+      assert(app.vault.files.has("Docs/Offline Note.md"), "note survived the pull");
+      const m = engine.getMapping("Docs/Offline Note.md");
+      assert(m, "note was pushed and mapped");
+      const remote = await api.getPageMarkdown(m!.pageId);
+      assert(remote.content.includes("written offline"), "content on the server");
+    });
+
+    await test("a mapped file with unsynced edits is not overwritten by a pull", async () => {
+      const { engine: e2, app: a2 } = makeEngine(api, [spaceCfg]);
+      await e2.load();
+      await e2.pullSpace(space.id, "Docs");
+      a2.vault.files.set("Docs/Root B.md", "beta + offline line");
+      await e2.pullSpace(space.id, "Docs"); // no merger: dirty file is kept
+      assertEq(a2.vault.files.get("Docs/Root B.md"), "beta + offline line", "local edit kept");
+    });
+
+    await test("a failed page fetch leaves the local tree untouched (no sweep)", async () => {
+      const { engine: e2, app: a2 } = makeEngine(api, [spaceCfg]);
+      await e2.load();
+      await e2.pullSpace(space.id, "Docs");
+      const before = [...a2.vault.files.keys()].sort();
+      const orig = (api as any).getPageMarkdown.bind(api);
+      (api as any).getPageMarkdown = async (id: string) => {
+        if (id === rootA.id) throw new Error("Docmost POST /pages/info -> 503: busy");
+        return orig(id);
+      };
+      try {
+        await e2.pullSpace(space.id, "Docs");
+      } finally {
+        (api as any).getPageMarkdown = orig;
+      }
+      const after = [...a2.vault.files.keys()].sort();
+      for (const f of before) assert(after.includes(f), "still there: " + f);
+    });
+
+    await test("a remotely deleted page with unsynced local edits leaves a recovery copy", async () => {
+      const { engine: e2, app: a2 } = makeEngine(api, [spaceCfg]);
+      await e2.load();
+      const victim = await api.createPage({ spaceId: space.id, title: "Doomed Edit", content: "x" });
+      await e2.pullSpace(space.id, "Docs");
+      a2.vault.files.set("Docs/Doomed Edit.md", "x plus my offline work");
+      await api.deletePage(victim.id);
+      await e2.pullSpace(space.id, "Docs");
+      assert(!a2.vault.files.has("Docs/Doomed Edit.md"), "file removed with its page");
+      const rec = [...a2.vault.files.entries()].find(([k, v]) => k.startsWith("Docmost recovery/") && v.includes("my offline work"));
+      assert(rec, "offline work kept in Docmost recovery/");
+    });
+
+    await test("a nested second space's files are not swept by the outer space", async () => {
+      const inner = await createTestSpace(api as any, "Inner");
+      try {
+        const innerCfg: SpaceMapping = { spaceId: inner.id, spaceName: inner.name, folder: "Docs/Inner", enabled: true };
+        await api.createPage({ spaceId: inner.id, title: "Inner Page", content: "inside" });
+        const { engine: e2, app: a2 } = makeEngine(api, [spaceCfg, innerCfg]);
+        await e2.load();
+        await e2.pullSpace(inner.id, "Docs/Inner");
+        assert(a2.vault.files.has("Docs/Inner/Inner Page.md"), "inner pulled");
+        await e2.pullSpace(space.id, "Docs");
+        assert(a2.vault.files.has("Docs/Inner/Inner Page.md"), "inner survives outer pull");
+        const outerTitles = (await api.sidebarPages(space.id)).map((p: any) => p.title);
+        assert(!outerTitles.includes("Inner Page"), "inner note not pushed into the outer space");
+      } finally {
+        await deleteTestSpace(api as any, inner.id);
+      }
+    });
+
+    suite("sync: offline operation queue");
+
+    await test("a delete queued while offline is sent on the next pull and not resurrected", async () => {
+      const { engine: e2, app: a2 } = makeEngine(api, [spaceCfg]);
+      await e2.load();
+      const p = await api.createPage({ spaceId: space.id, title: "Queued Delete", content: "q" });
+      await e2.pullSpace(space.id, "Docs");
+      a2.vault.files.delete("Docs/Queued Delete.md");
+      e2.removeMapping("Docs/Queued Delete.md");
+      await e2.addPending({ op: "delete", pageId: p.id, spaceId: space.id, title: "Queued Delete" });
+      await e2.pullSpace(space.id, "Docs");
+      assert(!a2.vault.files.has("Docs/Queued Delete.md"), "not pulled back");
+      const titles = (await api.sidebarPages(space.id)).map((x: any) => x.title);
+      assert(!titles.includes("Queued Delete"), "deleted on the server");
+    });
+
     suite("sync: spaceForFile");
 
     await test("resolves by deepest matching folder", async () => {

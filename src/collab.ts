@@ -13,6 +13,7 @@ import {
   yPositionToMdOffset,
   withResolveContext,
 } from "./markdown";
+import { dbg, dbgStack } from "./debug";
 
 // Conversion lives in ./markdown; re-exported for existing callers/tests.
 export {
@@ -77,18 +78,37 @@ export class CollabClient {
     return this.socket;
   }
 
+  private pending = new Map<string, Promise<CollabSession>>();
+
+  // Sessions are shared and reference counted: every open() must be paired
+  // with one session.close(). Concurrent opens of one page share a session.
   async open(pageId: string, events: CollabSessionEvents): Promise<CollabSession> {
     const existing = this.sessions.get(pageId);
     if (existing) {
+      existing.retain(events);
       return existing;
     }
-    const socket = await this.ensureSocket();
-    const token = await this.getToken();
-    const session = new CollabSession(pageId, socket, token, events, () =>
-      this.sessions.delete(pageId),
-    );
-    this.sessions.set(pageId, session);
-    return session;
+    const inFlight = this.pending.get(pageId);
+    if (inFlight) {
+      const s = await inFlight;
+      s.retain(events);
+      return s;
+    }
+    const created = (async () => {
+      const socket = await this.ensureSocket();
+      const token = await this.getToken();
+      const session: CollabSession = new CollabSession(pageId, socket, token, events, () => {
+        if (this.sessions.get(pageId) === session) this.sessions.delete(pageId);
+      });
+      this.sessions.set(pageId, session);
+      return session;
+    })();
+    this.pending.set(pageId, created);
+    try {
+      return await created;
+    } finally {
+      this.pending.delete(pageId);
+    }
   }
 
   get(pageId: string): CollabSession | undefined {
@@ -96,7 +116,7 @@ export class CollabClient {
   }
 
   async closeAll(): Promise<void> {
-    for (const s of [...this.sessions.values()]) s.close();
+    for (const s of [...this.sessions.values()]) s.destroy();
     this.sessions.clear();
     this.socket?.destroy();
     this.socket = null;
@@ -149,14 +169,7 @@ export class CollabSession {
         const md = this.render();
         if (first && this.events.resolveInitial) {
           this.pendingSeed = null;
-          let want: string | null = null;
-          try {
-            want = this.events.resolveInitial(md);
-          } catch {}
-          if (want !== null && want !== md && !this.isReadOnly()) this.setMarkdown(want);
-          const out = this.render();
-          this.lastEmittedMd = out;
-          this.events.onRemoteMarkdown(out);
+          this.runInitial();
           return;
         }
         if (this.pendingSeed !== null) {
@@ -195,6 +208,7 @@ export class CollabSession {
   // character, so concurrent edits merge and Docmost-only data (ids, comment
   // marks, colours, unsupported nodes) survives Obsidian edits.
   setMarkdown(md: string): void {
+    dbgStack("collab.setMarkdown", this.pageId, JSON.stringify(md.slice(0, 80)), "len", md.length);
     this.suppressEmit = true;
     try {
       this.inCtx(() => applyMarkdown(this.fragment, md));
@@ -227,6 +241,14 @@ export class CollabSession {
 
   get awareness(): any {
     return (this.provider as any).awareness;
+  }
+
+  // A background holder (a page embedded in the open note): Docmost users
+  // see no visitor on the page.
+  hidePresence(): void {
+    try {
+      this.awareness?.setLocalState(null);
+    } catch {}
   }
 
   setLocalUser(name: string, color: string): void {
@@ -332,10 +354,56 @@ export class CollabSession {
     return this.synced;
   }
 
+  // First-sync handshake with the owner (see CollabSessionEvents).
+  private initialDone = false;
+  private runInitial(): void {
+    if (this.initialDone || !this.events.resolveInitial) return;
+    this.initialDone = true;
+    const md = this.render();
+    let want: string | null = null;
+    try {
+      want = this.events.resolveInitial(md);
+    } catch {}
+    dbg("collab.resolveInitial", this.pageId, "remoteLen", md.length, "want", want === null ? null : want.length);
+    if (want !== null && want !== md && !this.isReadOnly()) this.setMarkdown(want);
+    const out = this.render();
+    this.lastEmittedMd = out;
+    this.events.onRemoteMarkdown(out);
+  }
+
+  private holds = 1;
+  private destroyed = false;
+
+  // Another holder. An owner (with resolveInitial: the editor) takes over
+  // the callbacks; if the document already synced for a passive holder (a
+  // background merge), its first-sync handshake runs now.
+  retain(events: CollabSessionEvents): void {
+    this.holds++;
+    if (events.resolveInitial) {
+      this.events = events;
+      this.initialDone = false;
+      if (this.synced) this.runInitial();
+    }
+  }
+
+  // Release one hold; the connection closes with the last one.
   close(): void {
+    if (this.destroyed) return;
+    if (--this.holds > 0) return;
+    this.destroy();
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    try { this.setLocalSelection(null); } catch {}
     this.provider.destroy();
     this.doc.destroy();
     this.onClose();
+  }
+
+  isClosed(): boolean {
+    return this.destroyed;
   }
 }
 

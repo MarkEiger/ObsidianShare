@@ -7,6 +7,7 @@ import { DocmostSettings, Mapping, PageMapping, Page, SpaceMapping } from "./typ
 import { ReadOnlyPageError, ReconcileOutcome } from "./merge";
 import { setLinkResolver } from "./markdown";
 import { bodyOf, fileWithAlias } from "./frontmatter";
+import { dbg } from "./debug";
 
 // A page title is "clean" for a bare [[Title]] wikilink only if it has no
 // characters that break wikilink/alias parsing. Dirty titles fall back to
@@ -22,6 +23,16 @@ function normTitle(title: string): string {
 const MAPPING_PATH = ".obsidian/plugins/docmost-sync/mapping.json";
 // Last-synced markdown per pageId: the common ancestor for 3-way merges.
 const BASES_PATH = ".obsidian/plugins/docmost-sync/bases.json";
+// Local tree operations the server could not take yet (offline): replayed
+// before every pull/poll so they are not silently reverted.
+const PENDING_PATH = ".obsidian/plugins/docmost-sync/pending.json";
+export interface PendingOp {
+  op: "delete" | "move" | "title";
+  pageId: string;
+  spaceId: string;
+  title?: string;
+}
+
 // Unsynced local edits the server can no longer take (page trashed /
 // read-only, or both sides changed with no known ancestor) are kept here,
 // outside every space folder, like Docmost's "refused-copy" recovery.
@@ -60,6 +71,12 @@ export class SyncEngine {
   // main.ts wires this to its _suppressRemoteEcho set, so files the sweep
   // deletes don't get re-pushed as user-initiated deletes by the vault
   // "delete" handler (which would call api.deletePage on the server).
+  // Paths the plugin itself created; their "create" event is ignored.
+  private markSeen: ((path: string) => void) | null = null;
+  setMarkSeen(fn: (path: string) => void): void {
+    this.markSeen = fn;
+  }
+
   setSuppressEcho(fn: (path: string) => void): void {
     this.suppressEcho = fn;
   }
@@ -82,6 +99,13 @@ export class SyncEngine {
 
   getBase(pageId: string): string | undefined {
     return this.bases[pageId];
+  }
+
+  // The stored ancestor, only if it is the content we last synced.
+  trustedBase(m: PageMapping): string | undefined {
+    const b = this.bases[m.pageId];
+    if (b === undefined) return undefined;
+    return m.lastSyncedHash === undefined || hash(b) === m.lastSyncedHash ? b : undefined;
   }
 
   setBase(pageId: string, content: string): void {
@@ -147,8 +171,43 @@ export class SyncEngine {
   // Write `body` to a page file, refreshing its alias frontmatter from the
   // page title and preserving any non-alias frontmatter already there.
   async writeBody(file: TFile, body: string, m: PageMapping): Promise<void> {
-    const prior = await this.app.vault.read(file).catch(() => "");
+    const prior = (await this.openEditorText(file)) ?? (await this.app.vault.read(file).catch(() => ""));
     const content = this.settings.idAsFilename ? fileWithAlias(body, m.title, prior) : body;
+    await this.writeFileText(file, content);
+  }
+
+  // The live text of a note that is open in an editor (unsaved keystrokes
+  // included), or null when it isn't open.
+  private openEditor(file: TFile): any | null {
+    const leaves: any[] = (this.app.workspace as any)?.getLeavesOfType?.("markdown") ?? [];
+    for (const l of leaves) {
+      const v = l?.view;
+      if (v?.file === file && v.editor) return v.editor;
+    }
+    return null;
+  }
+
+  private async openEditorText(file: TFile): Promise<string | null> {
+    return this.openEditor(file)?.getValue() ?? null;
+  }
+
+  // Write a note. An open note is changed through its editor (a minimal
+  // splice), so a concurrent keystroke is never overwritten by a disk write
+  // and the caret stays put; otherwise a plain vault write.
+  async writeFileText(file: TFile, content: string): Promise<void> {
+    const ed = this.openEditor(file);
+    if (ed) {
+      const cur: string = ed.getValue();
+      if (cur === content) return;
+      let i = 0;
+      const min = Math.min(cur.length, content.length);
+      while (i < min && cur.charCodeAt(i) === content.charCodeAt(i)) i++;
+      let j = 0;
+      while (j < cur.length - i && j < content.length - i && cur.charCodeAt(cur.length - 1 - j) === content.charCodeAt(content.length - 1 - j)) j++;
+      this.suppressEcho?.(file.path);
+      ed.replaceRange(content.slice(i, content.length - j), ed.offsetToPos(i), ed.offsetToPos(cur.length - j));
+      return;
+    }
     this.suppressEcho?.(file.path);
     await this.app.vault.modify(file, content);
   }
@@ -162,13 +221,10 @@ export class SyncEngine {
   // the body (so it can't churn a hash or a merge).
   async refreshAlias(file: TFile, m: PageMapping): Promise<void> {
     if (!this.settings.idAsFilename) return;
-    const prior = await this.app.vault.read(file).catch(() => null);
+    const prior = (await this.openEditorText(file)) ?? (await this.app.vault.read(file).catch(() => null));
     if (prior == null) return;
     const want = fileWithAlias(bodyOf(prior), m.title, prior);
-    if (want !== prior) {
-      this.suppressEcho?.(file.path);
-      await this.app.vault.modify(file, want);
-    }
+    if (want !== prior) await this.writeFileText(file, want);
   }
 
   // Bring one mapped file and its page together the way Docmost would:
@@ -185,8 +241,13 @@ export class SyncEngine {
       await this.attachments.prepareUploads(local, { pageId: m.pageId, spaceId: m.spaceId, sourcePath: file.path });
     }
     let out: ReconcileOutcome;
+    // A base that is not the last-synced content cannot tell local edits
+    // from stale text — merging against it would replay "deletions" onto
+    // the live document. Treat it as unknown (no-base: server wins, local
+    // work goes to a recovery copy).
+    const base = this.trustedBase(m);
     try {
-      out = await this.merger(m.pageId, this.bases[m.pageId], local, localDirty);
+      out = await this.merger(m.pageId, base, local, localDirty);
     } catch (e) {
       if (!(e instanceof ReadOnlyPageError)) throw e;
       // Server refuses our write. Keep the local work aside, then follow
@@ -228,7 +289,8 @@ export class SyncEngine {
       await this.refreshAlias(file, m);
     }
     this.markSynced(m, out.markdown);
-    m.remoteUpdatedAt = new Date().toISOString();
+    // remoteUpdatedAt stays a SERVER timestamp (set by pull/poll); a local
+    // clock value would make polls skip Docmost edits under clock skew.
     await this.save();
     return result;
   }
@@ -312,6 +374,77 @@ export class SyncEngine {
     } catch {
       this.bases = {};
     }
+    try {
+      this.pending = JSON.parse(await this.app.vault.adapter.read(PENDING_PATH));
+      if (!Array.isArray(this.pending)) this.pending = [];
+    } catch {
+      this.pending = [];
+    }
+  }
+
+  // ---- offline queue -------------------------------------------------------
+
+  private pending: PendingOp[] = [];
+
+  async addPending(op: PendingOp): Promise<void> {
+    // a delete supersedes everything queued for the page
+    this.pending = this.pending.filter((p) => p.pageId !== op.pageId || (op.op !== "delete" && p.op !== op.op));
+    this.pending.push(op);
+    await this.save();
+    new Notice("Docmost: server unreachable — the change will be sent when it is back.");
+  }
+
+  hasPending(pageId: string, op: PendingOp["op"]): boolean {
+    return this.pending.some((p) => p.pageId === pageId && p.op === op);
+  }
+
+  pendingDeletes(): Set<string> {
+    return new Set(this.pending.filter((p) => p.op === "delete").map((p) => p.pageId));
+  }
+
+  // Send queued operations; keep the ones that still fail for network reasons.
+  async replayPending(): Promise<void> {
+    if (!this.pending.length) return;
+    const keep: PendingOp[] = [];
+    for (const op of this.pending) {
+      try {
+        if (op.op === "delete") {
+          await this.api.deletePage(op.pageId);
+          this.socket?.emitDeleteTreeNode(op.spaceId, { id: op.pageId, spaceId: op.spaceId, name: op.title ?? "" });
+          await this.applyRemoteDelete(op.pageId).catch(() => {});
+        } else if (op.op === "title") {
+          const m = this.findByPageId(op.pageId)?.m;
+          const title = m?.title ?? op.title ?? "";
+          const updated = await this.api.updatePageTitle(op.pageId, title);
+          this.socket?.emitUpdateOne(op.spaceId, op.pageId, {
+            title,
+            slugId: (updated as any)?.slugId,
+            parentPageId: updated?.parentPageId ?? null,
+            icon: updated?.icon ?? null,
+          });
+        } else if (op.op === "move") {
+          const e = this.fileForPageId(op.pageId) ?? this.dirForPageId(op.pageId);
+          const space = e ? this.spaceForPath(e.path, this.settings.spaces) : undefined;
+          if (e && space) {
+            const parentId = await this.ensureAncestorPages(e.path, space.folder, space.spaceId);
+            const position = await this.computeEndPosition(space.spaceId, parentId);
+            await this.api.movePage(op.pageId, position, parentId);
+            this.socket?.emitMoveTreeNode(space.spaceId, op.pageId, parentId ?? "", null, 0, position, {
+              title: e.m.title ?? "",
+              parentPageId: parentId,
+            });
+          }
+        }
+      } catch (e: any) {
+        const msg = String(e?.message ?? e);
+        const status = Number((msg.match(/-> (\d{3})\b/) ?? [])[1]);
+        // definite client errors (gone, forbidden…) are dropped; network
+        // errors, timeouts and 5xx are retried later
+        if (!(status >= 400 && status < 500 && status !== 408 && status !== 429)) keep.push(op);
+      }
+    }
+    this.pending = keep;
+    await this.save();
   }
 
   async save(): Promise<void> {
@@ -327,6 +460,7 @@ export class SyncEngine {
     const live = new Set(Object.values(this.mapping).map((m) => m.pageId));
     for (const id of Object.keys(this.bases)) if (!live.has(id)) delete this.bases[id];
     await this.app.vault.adapter.write(BASES_PATH, JSON.stringify(this.bases));
+    await this.app.vault.adapter.write(PENDING_PATH, JSON.stringify(this.pending));
   }
 
   getMapping(path: string): PageMapping | undefined {
@@ -338,7 +472,21 @@ export class SyncEngine {
   }
 
   removeMapping(path: string): void {
+    const m = this.mapping[path];
+    if (m) this.recentTitles.set(m.pageId, { title: m.title ?? "", at: Date.now() });
     delete this.mapping[path];
+  }
+
+  // Titles of pages whose mapping just went away: the file list may still
+  // show the {pageId} row for a moment while it is being deleted/moved.
+  private recentTitles = new Map<string, { title: string; at: number }>();
+  titleForPageId(pageId: string): string | undefined {
+    const hit = this.findByPageId(pageId);
+    if (hit) return hit.m.title ?? "";
+    const r = this.recentTitles.get(pageId);
+    if (r && Date.now() - r.at < 30_000) return r.title;
+    if (r) this.recentTitles.delete(pageId);
+    return undefined;
   }
 
   renameMapping(oldPath: string, newPath: string): boolean {
@@ -389,6 +537,18 @@ export class SyncEngine {
   // A page with children maps to TWO local paths: "…/Title.md" and the
   // sibling folder "…/Title". Every remote-event handler has to deal with
   // both, so the order-dependent single-result lookup is not enough.
+  // After a cross-space move Docmost moves the whole subtree: every local
+  // entry of the page and of its descendants now belongs to `spaceId`.
+  setSubtreeSpace(pageId: string, spaceId: string): void {
+    const roots = this.findAllByPageId(pageId);
+    for (const r of roots) {
+      r.m.spaceId = spaceId;
+      if (!r.path.endsWith(".md")) {
+        for (const [k, v] of Object.entries(this.mapping)) if (k.startsWith(r.path + "/")) v.spaceId = spaceId;
+      }
+    }
+  }
+
   findAllByPageId(pageId: string): Array<{ path: string; m: PageMapping }> {
     const out: Array<{ path: string; m: PageMapping }> = [];
     for (const [path, m] of Object.entries(this.mapping)) {
@@ -570,6 +730,11 @@ export class SyncEngine {
         }
       }
     }
+    if (this.settings.idAsFilename && changed) {
+      const fe = this.fileForPageId(pageId);
+      const tf = fe ? this.app.vault.getAbstractFileByPath(fe.path) : null;
+      if (tf instanceof TFile && fe) await this.refreshAlias(tf, fe.m).catch(() => {});
+    }
     if (changed) await this.save();
     return changed;
   }
@@ -685,6 +850,12 @@ export class SyncEngine {
       await this.save();
       return "skipped-dirty";
     }
+    if (this.merger) {
+      // REST is only the trigger: the snapshot can lag the live document,
+      // so take the content from the live document itself.
+      const r = await this.reconcileFile(file);
+      return r === "unchanged" ? "unchanged" : "applied";
+    }
     await this.writeBody(file, remoteContent, m);
     this.markSynced(m, remoteContent);
     await this.save();
@@ -696,6 +867,7 @@ export class SyncEngine {
   // fallback that catches edits made through the Docmost editor (Yjs
   // collab), which never produce socket.io tree events.
   async pollSpaces(spaces: SpaceMapping[]): Promise<{ updated: number; created: number }> {
+    await this.replayPending().catch(() => {});
     let updated = 0;
     let created = 0;
     for (const s of spaces) {
@@ -708,6 +880,8 @@ export class SyncEngine {
       }
       for (const p of items) {
         if (!p?.id) continue;
+        // local changes still queued for the server win over its old state
+        if (this.hasPending(p.id, "delete")) continue;
         const entries = this.findAllByPageId(p.id);
         if (!entries.length) {
           const path = await this.applyRemoteAdd(s.spaceId, {
@@ -719,10 +893,10 @@ export class SyncEngine {
         }
         const m = entries[0].m;
         // rename first so the content fetch lands in the renamed file
-        if (typeof p.title === "string") await this.applyRemoteRename(p.id, p.title);
+        if (typeof p.title === "string" && !this.hasPending(p.id, "title")) await this.applyRemoteRename(p.id, p.title);
         // reconcile location: /pages/recent carries the live parentPageId,
         // and a REST/web move produces no socket event we can rely on
-        if (p.parentPageId !== undefined) {
+        if (p.parentPageId !== undefined && !this.hasPending(p.id, "move")) {
           const localParent = this.localParentPageId(p.id);
           if (localParent !== "unknown" && localParent !== (p.parentPageId ?? null)) {
             const moved = await this.applyRemoteMove(p.id, p.parentPageId ?? null);
@@ -810,6 +984,8 @@ export class SyncEngine {
   async pullSpace(spaceId: string, folder: string): Promise<number> {
     const base = normalizePath(folder);
     await this.ensureDir(base);
+    await this.replayPending().catch(() => {});
+    const deletedHere = this.pendingDeletes();
 
     const root = await this.api.sidebarPages(spaceId);
     if (!root.length) new Notice("Docmost: space returned 0 root pages — check space ID");
@@ -818,16 +994,25 @@ export class SyncEngine {
     // is a leftover from a previous pull (e.g. a page that's since been
     // renamed) and gets swept after the walk.
     const kept = new Set<string>([base]);
+    // Pages the server still has. Anything mapped outside this set is gone.
+    const seenIds = new Set<string>();
+    // A page that could not be fetched leaves its subtree unknown: the sweep
+    // must not treat it as deleted.
+    let incomplete = false;
     let count = 0;
     const walk = async (pages: Page[], parentDir: string, depth: number) => {
       for (const p of pages) {
         if (!p?.id) {
           continue;
         }
+        seenIds.add(p.id);
+        // deleted locally while offline (delete not sent yet): don't resurrect
+        if (deletedHere.has(p.id)) continue;
         let full: Page & { content: string };
         try {
           full = await this.api.getPageMarkdown(p.id);
         } catch (e) {
+          incomplete = true;
           continue;
         }
         const title = full.title || p.title || "";
@@ -844,26 +1029,56 @@ export class SyncEngine {
           stem = `${baseStem} ${n}`;
           path = normalizePath(`${parentDir}/${stem}.md`);
         }
+        // Already synced locally (possibly at another path after a remote
+        // move): bring THAT file here and reconcile it, never overwrite it
+        // with the REST snapshot — the snapshot can lag the live document
+        // and would throw away unsynced local edits.
+        const prev = this.fileForPageId(p.id);
+        if (prev && prev.path !== path && !kept.has(prev.path) && !this.app.vault.getAbstractFileByPath(path)) {
+          const af = this.app.vault.getAbstractFileByPath(prev.path);
+          if (af instanceof TFile) {
+            await this.ensureDir(parentDir);
+            this.suppressEcho?.(path);
+            this.suppressEcho?.(prev.path);
+            try {
+              await this.app.fileManager.renameFile(af, path);
+              this.renameMapping(prev.path, path);
+            } catch {}
+          }
+        }
         kept.add(path);
+        const existingFile = this.app.vault.getAbstractFileByPath(path);
+        const existingM = this.getMapping(path);
         const localContent = await this.toLocalMd(full.content || "", { pageId: p.id, spaceId });
-        await this.writeMarkdown(path, this.fileContentFor(localContent, { title }));
-        this.setMapping(path, {
-          pageId: p.id,
-          spaceId,
-          title,
-          slugId: full.slugId,
-          remoteUpdatedAt: full.updatedAt,
-          lastSyncedHash: hash(localContent),
-        });
-        this.setBase(p.id, localContent);
-        count++;
-
-        const children = await this.api.sidebarPages(spaceId, p.id);
-        if (children.length) {
-          const dir = normalizePath(`${parentDir}/${stem}`);
-          kept.add(dir);
-          await this.ensureDir(dir);
-          this.setMapping(dir, {
+        if (existingFile instanceof TFile && existingM?.pageId === p.id) {
+          existingM.title = title;
+          existingM.slugId = full.slugId;
+          existingM.spaceId = spaceId;
+          const local = await this.readBody(existingFile);
+          const dirty = hash(local) !== existingM.lastSyncedHash;
+          const remoteMoved = hash(localContent) !== existingM.lastSyncedHash;
+          if (this.contentGuard?.(p.id)) {
+            // the open live session owns this file
+          } else if (dirty || remoteMoved) {
+            if (this.merger) {
+              dbg("pullSpace reconcile", path, "dirty", dirty, "remoteChanged", remoteMoved);
+              try {
+                await this.reconcileFile(existingFile);
+              } catch (e) {
+                console.warn(LOG, "reconcile during pull failed; local file kept", path, e);
+              }
+            } else if (!dirty) {
+              await this.writeBody(existingFile, localContent, existingM);
+              this.markSynced(existingM, localContent);
+              existingM.remoteUpdatedAt = full.updatedAt;
+            }
+            // dirty without a merger: keep the local edits for the next push
+          }
+          await this.refreshAlias(existingFile, existingM).catch(() => {});
+        } else {
+          dbg("pullSpace write", path, "len", localContent.length);
+          await this.writeMarkdown(path, this.fileContentFor(localContent, { title }));
+          this.setMapping(path, {
             pageId: p.id,
             spaceId,
             title,
@@ -871,12 +1086,45 @@ export class SyncEngine {
             remoteUpdatedAt: full.updatedAt,
             lastSyncedHash: hash(localContent),
           });
+          this.setBase(p.id, localContent);
+        }
+        count++;
+
+        const children = await this.api.sidebarPages(spaceId, p.id);
+        if (children.length) {
+          const dir = normalizePath(`${parentDir}/${stem}`);
+          kept.add(dir);
+          await this.ensureDir(dir);
+          const fileM = this.getMapping(path);
+          this.setMapping(dir, {
+            pageId: p.id,
+            spaceId,
+            title,
+            slugId: full.slugId,
+            remoteUpdatedAt: fileM?.remoteUpdatedAt ?? full.updatedAt,
+            lastSyncedHash: fileM?.lastSyncedHash ?? hash(localContent),
+          });
           await walk(children, dir, depth + 1);
         }
       }
     };
     await walk(root, base, 0);
-    await this.sweepStale(base, kept);
+    if (incomplete) {
+      console.warn(LOG, "pull of", base, "was incomplete; leaving local files untouched");
+    } else {
+      const unsynced = await this.sweepStale(base, kept, spaceId, seenIds);
+      // Notes that exist only locally (created offline, by another tool, or
+      // already in a folder bound to this space) are pushed, never swept.
+      for (const f of unsynced) {
+        if (this.getMapping(f.path)) continue;
+        try {
+          await this.pushFile(f, spaceId, base);
+          count++;
+        } catch (e) {
+          console.warn(LOG, "push of local-only note failed", f.path, e);
+        }
+      }
+    }
     await this.save();
     return count;
   }
@@ -887,19 +1135,28 @@ export class SyncEngine {
   // delete is announced via suppressEcho so the vault "delete" handler in
   // main.ts skips the usual REST + socket fan-out (we don't want to wipe
   // pages on the server we just pulled from).
-  private async sweepStale(base: string, kept: Set<string>): Promise<void> {
+  private async sweepStale(base: string, kept: Set<string>, spaceId: string, seenIds: Set<string>): Promise<TFile[]> {
     const root = this.app.vault.getAbstractFileByPath(base);
-    if (!(root instanceof TFolder)) return;
+    if (!(root instanceof TFolder)) return [];
+    // Other spaces may live in folders nested under this one: not ours.
+    const nested = this.settings.spaces
+      .filter((x) => x.spaceId !== spaceId)
+      .map((x) => normalizePath((x.folder ?? "").trim()).replace(/\/+$/, ""))
+      .filter((f) => f && f.toLowerCase().startsWith(base.toLowerCase() + "/"))
+      .map((f) => f.toLowerCase());
+    const isNested = (path: string) => nested.some((n) => path.toLowerCase() === n || path.toLowerCase().startsWith(n + "/"));
 
     const victims: TAbstractFile[] = [];
     const collect = (node: TFolder) => {
       for (const child of node.children) {
+        if (isNested(child.path)) continue;
         if (child instanceof TFolder) collect(child);
         victims.push(child);
       }
     };
     collect(root);
 
+    const unsynced: TFile[] = [];
     for (const f of victims) {
       if (kept.has(f.path)) continue;
       // Non-markdown files are attachments or user files, never pages —
@@ -907,13 +1164,43 @@ export class SyncEngine {
       // is left alone too.
       if (f instanceof TFile && f.extension !== "md") continue;
       if (this.isAttachmentPath(f.path)) continue;
-      // A non-empty folder that survives this far has kept descendants
-      // inside it — leave it so vault.delete doesn't recurse into them.
-      if (f instanceof TFolder && f.children.length > 0) continue;
+      const m = this.getMapping(f.path);
+      if (f instanceof TFile) {
+        if (!m) {
+          unsynced.push(f);
+          continue;
+        }
+        if (m.spaceId !== spaceId) continue;
+        // A stale path of a page that is still on the server, or a page
+        // deleted on the server: unsynced local work is kept aside first.
+        const body = await this.readBody(f).catch(() => null);
+        if (body !== null && hash(body) !== m.lastSyncedHash && body.trim()) {
+          const why = seenIds.has(m.pageId) ? "page moved on server" : "page removed on server";
+          await this.saveRecoveryCopy(f.path, body, m.title, why).catch(() => {});
+        }
+      } else {
+        // folders: only mapped page folders of this space, once emptied
+        if (!m || m.spaceId !== spaceId) continue;
+        if (f instanceof TFolder && f.children.length > 0) continue;
+      }
       this.suppressEcho?.(f.path);
-      try { await this.app.vault.delete(f, true); } catch {}
+      await this.trashLocal(f);
       this.removeMapping(f.path);
     }
+    return unsynced;
+  }
+
+  // Remove a local file/folder the way the user would (respects their trash
+  // setting) — never a permanent delete.
+  async trashLocal(f: TAbstractFile): Promise<void> {
+    const fm: any = (this.app as any).fileManager;
+    try {
+      if (fm?.trashFile) {
+        await fm.trashFile(f);
+        if (!this.app.vault.getAbstractFileByPath(f.path)) return;
+      }
+    } catch {}
+    try { await this.app.vault.trash(f, false); } catch {}
   }
 
   // The title a content push may send for an already-mapped file. With
@@ -977,14 +1264,6 @@ export class SyncEngine {
       if (this.settings.idAsFilename) {
         const dir = file.path.split("/").slice(0, -1).join("/");
         finalPath = normalizePath((dir ? dir + "/" : "") + `${p.id}.md`);
-        if (finalPath !== file.path) {
-          this.suppressEcho?.(finalPath);
-          try {
-            await this.app.fileManager.renameFile(file, finalPath);
-          } catch {
-            finalPath = file.path;
-          }
-        }
       }
       const newMapping: PageMapping = {
         pageId: p.id,
@@ -994,6 +1273,18 @@ export class SyncEngine {
         remoteUpdatedAt: p.updatedAt,
         lastSyncedHash: hash(content),
       };
+      if (finalPath !== file.path) {
+        // map the id path BEFORE the rename: the explorer/tab re-render on
+        // the rename event must already find the title (no uuid flash)
+        this.setMapping(finalPath, newMapping);
+        this.suppressEcho?.(finalPath);
+        try {
+          await this.app.fileManager.renameFile(file, finalPath);
+        } catch {
+          this.removeMapping(finalPath);
+          finalPath = file.path;
+        }
+      }
       this.setMapping(finalPath, newMapping);
       this.setBase(p.id, content);
       // Give the freshly-created file its alias frontmatter.
@@ -1144,6 +1435,10 @@ export class SyncEngine {
 
   private async ensureDir(path: string): Promise<void> {
     if (!(await this.app.vault.adapter.exists(path))) {
+      // adapter.mkdir bypasses the vault API: Obsidian's watcher reports the
+      // folder later as a user "create" — mark exactly this path as ours
+      // (not a prefix suppression: notes created inside it are the user's).
+      (this.markSeen ?? this.suppressEcho)?.(path);
       await this.app.vault.adapter.mkdir(path);
     }
   }

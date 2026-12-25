@@ -174,9 +174,10 @@ const REP_ATTRS: Record<string, Array<[string, boolean]>> = {
 const REP_MARKS = ["link", "bold", "italic", "strike", "underline", "highlight", "subscript", "superscript", "code"];
 const REP_MARK_SET = new Set(REP_MARKS);
 
-const CALLOUT_TYPES = new Set(["info", "success", "warning", "danger"]);
+// Docmost's own callout types round-trip as themselves; other Obsidian
+// callout kinds map to the closest one.
+const CALLOUT_TYPES = new Set(["default", "info", "note", "success", "warning", "danger"]);
 const CALLOUT_ALIASES: Record<string, string> = {
-  note: "info",
   info: "info",
   abstract: "info",
   summary: "info",
@@ -334,6 +335,16 @@ class Out {
       }
     }
   }
+  // write the pending line prefix now (an empty quoted line: ">")
+  touch(): void {
+    if (this.pending) {
+      this.s += this.prefix.trimEnd();
+      this.pending = false;
+    }
+  }
+  get tracking(): boolean {
+    return this.track;
+  }
   push(p: string): void {
     this.prefixes.push(p);
   }
@@ -435,7 +446,9 @@ function repMarks(attrs: Record<string, any> | undefined | null): Record<string,
 }
 
 function escapeChar(ch: string, prev: string, next: string, rest: string, level: number, mode: InlineMode): string {
-  if (ch === "\\") return next === "" || ASCII_PUNCT.test(next) || level >= 2 ? "\\\\" : "\\";
+  // a "\\" ending a text node is literal unless something follows it (the
+  // parse check that picks the escape level decides)
+  if (ch === "\\") return (next === "" && level === 0) ? "\\" : next === "" || ASCII_PUNCT.test(next) || level >= 2 ? "\\\\" : "\\";
   if (mode === "cell" && ch === "|") return "\\|";
   if (level === 0) return ch;
   if (level >= 2) {
@@ -583,9 +596,19 @@ function serializeInline(el: Y.XmlElement, mode: InlineMode, level: number): Inl
             }
             const prev = k > 0 ? s[k - 1] : str[str.length - 1] ?? "";
             let piece = escapeChar(ch, prev, next, s.slice(k), level, mode);
+            // a literal "!" right before a page mention would turn it into
+            // an `![[embed]]`
+            if (ch === "!" && piece === "!" && base + k === tlen - 1 && ci + 1 < nkids) {
+              const sib = el.get(ci + 1) as any;
+              if (sib instanceof Y.XmlElement && sib.nodeName === "mention") piece = "\\!";
+            }
             if (full && mode === "para" && piece === ch) {
+              // (after up to three spaces too: ` - x` is a bullet in
+              // Obsidian, plain text in Docmost)
+              const lineSoFar = str.slice(str.lastIndexOf("\n") + 1);
               if (lineStart && "-+#>|=".includes(ch)) piece = "\\" + ch;
-              else if ((ch === "." || ch === ")") && /^\d+$/.test(str.slice(str.lastIndexOf("\n") + 1))) piece = "\\" + ch;
+              else if (/^ {1,3}$/.test(lineSoFar) && "-+>".includes(ch)) piece = "\\" + ch;
+              else if ((ch === "." || ch === ")") && /^ {0,3}\d+$/.test(lineSoFar)) piece = "\\" + ch;
             }
             emitText(piece);
           }
@@ -615,14 +638,33 @@ function serializeInline(el: Y.XmlElement, mode: InlineMode, level: number): Inl
       if (name === "hardBreak") {
         // a newline that would leave an empty line (start, end, or two in a
         // row) would split the paragraph: spell those as <br>
-        const lonely = str === "" || str.endsWith("\n") || str.endsWith("<br>") || ci === nkids - 1;
+        // (also when only spaces follow, up to the next break or the end:
+        // a line of spaces is a blank line)
+        let onlySpaces = true;
+        for (let cj = ci + 1; cj < nkids && onlySpaces; cj++) {
+          const next = el.get(cj);
+          if (next instanceof Y.XmlText) onlySpaces = !next.toString().trim();
+          else break;
+        }
+        // (or after a line of only spaces/tabs: that line would be blank)
+        const lineSoFar = str.slice(str.lastIndexOf("\n") + 1);
+        const lonely = str === "" || str.endsWith("\n") || str.endsWith("<br>") || ci === nkids - 1 || onlySpaces || (lineSoFar.length > 0 && !lineSoFar.trim());
         emitText(mode === "para" && !lonely ? "\n" : "<br>");
       } else if (name === "mathInline") {
         emitText("$" + String(child.getAttribute("text") ?? "") + "$");
       } else if (name === "mention" && child.getAttribute("entityType") === "page" && child.getAttribute("entityId")) {
         const label = String(child.getAttribute("label") ?? "");
         const target = pageToLink(String(child.getAttribute("entityId")), label);
-        emitText("[[" + target + (label && label !== target ? "|" + label.replace(/[\]|]/g, " ") : "") + "]]");
+        const mid = String(child.getAttribute("id") ?? "");
+        const embed = mid.startsWith(EMBED_MENTION_PREFIX);
+        const ai = mid.indexOf(MENTION_ANCHOR);
+        let anchor = "";
+        if (ai >= 0) {
+          try {
+            anchor = "#" + decodeURIComponent(mid.slice(ai + MENTION_ANCHOR.length));
+          } catch {}
+        }
+        emitText((embed ? "!" : "") + "[[" + target + anchor + (label && label !== target ? "|" + label.replace(/[\]|]/g, " ") : "") + "]]");
       } else {
         emitText(placeholderInline(yToPm(child)[0]));
       }
@@ -667,16 +709,30 @@ function normalizeInlineForSig(nodes: PMNode[]): PMNode[] {
     if (n.type === "hardBreak") return { type: "hardBreak" };
     if (n.type === "mathInline") return { type: "mathInline", attrs: { text: String(n.attrs?.text ?? "") } };
     if (n.type === "mention" && n.attrs?.entityType === "page")
-      return { type: "mention", attrs: { entityId: n.attrs?.entityId } };
+      return {
+        type: "mention",
+        attrs: {
+          entityId: n.attrs?.entityId,
+          embed: String(n.attrs?.id ?? "").startsWith(EMBED_MENTION_PREFIX),
+          anchor: String(n.attrs?.id ?? "").split(MENTION_ANCHOR)[1] ?? "",
+        },
+      };
     return { type: n.type, attrs: n.attrs ?? {} };
   });
 }
 
-function inlineBuf(el: Y.XmlElement, mode: InlineMode): InlineBuf {
+function inlineBuf(el: Y.XmlElement, mode: InlineMode, itemFirst = false): InlineBuf {
   const want = inlineSigFromY(el);
   const check = (b: InlineBuf): boolean => {
     let nodes: PMNode[];
-    if (mode === "para") {
+    if (itemFirst) {
+      // the first paragraph of a list item: read the way it will be read,
+      // after its marker (where "- x" / "# x" are plain text)
+      const blocks = parseMarkdown("- " + b.str.replace(/\n/g, "\n  "));
+      const item = blocks.length === 1 && blocks[0].type === "bulletList" && blocks[0].content?.length === 1 ? blocks[0].content[0] : null;
+      if (!item || item.content?.length !== 1 || item.content[0].type !== "paragraph") return false;
+      nodes = item.content[0].content ?? [];
+    } else if (mode === "para") {
       const blocks = parseMarkdown(b.str);
       if (b.str === "") nodes = [];
       else if (blocks.length !== 1 || blocks[0].type !== "paragraph") return false;
@@ -825,6 +881,64 @@ function serializeTable(out: Out, table: Y.XmlElement): void {
   out.recEl(table, table.length, table.length);
 }
 
+// Two lists of the same kind in a row parse back as ONE list; a
+// LIST_BREAK line between them keeps them apart.
+function listsWouldMerge(prev: any, next: any): boolean {
+  return (
+    prev instanceof Y.XmlElement &&
+    next instanceof Y.XmlElement &&
+    prev.nodeName === next.nodeName &&
+    /^(bulletList|orderedList|taskList)$/.test(prev.nodeName)
+  );
+}
+
+function writeListBreak(out: Out): void {
+  out.write(LIST_BREAK);
+  out.nl();
+  out.nl();
+}
+
+// Children of a quote / callout: empty paragraphs are empty quoted lines,
+// with the same rule as the top level (between blocks: one extra line
+// each beyond the separating one; at the start/end: one line each).
+function serializeQuotedChildren(out: Out, el: Y.XmlElement): void {
+  const n = el.length;
+  let wrote = false;
+  let prev: any = null;
+  let empties: Array<[number, any]> = [];
+  const rec = (i: number, c: any) => {
+    out.recEl(el, i, n);
+    if (out.tracking) out.elMap.set(c, [out.pos()]);
+  };
+  for (let i = 0; i < n; i++) {
+    const c = el.get(i) as any;
+    if (isEmptyParagraph(c)) {
+      empties.push([i, c]);
+      continue;
+    }
+    if (wrote) {
+      out.nl();
+      out.nl();
+    }
+    for (const [ei, ec] of empties) {
+      rec(ei, ec);
+      out.nl();
+    }
+    if (wrote && !empties.length && listsWouldMerge(prev, c)) writeListBreak(out);
+    empties = [];
+    out.recEl(el, i, n);
+    serializeBlock(out, c, false);
+    wrote = true;
+    prev = c;
+  }
+  empties.forEach(([ei, ec], k) => {
+    if (wrote || k > 0) out.nl();
+    out.touch();
+    rec(ei, ec);
+  });
+  out.recEl(el, n, n);
+}
+
 function serializeChildren(out: Out, el: Y.XmlElement, tightLists: boolean): void {
   const n = el.length;
   let wrote = false;
@@ -834,7 +948,9 @@ function serializeChildren(out: Out, el: Y.XmlElement, tightLists: boolean): voi
     if (wrote) {
       out.nl();
       const isList = c instanceof Y.XmlElement && /^(bulletList|orderedList|taskList)$/.test(c.nodeName);
-      if (!(tightLists && isList)) out.nl();
+      const merge = listsWouldMerge(el.get(i - 1), c);
+      if (!(tightLists && isList) || merge) out.nl();
+      if (merge) writeListBreak(out);
     }
     serializeBlock(out, c, tightLists && i === 0);
     wrote = true;
@@ -876,18 +992,38 @@ function serializeList(out: Out, list: Y.XmlElement): void {
 function serializeItem(out: Out, item: Y.XmlElement, listName: string): void {
   const n = item.length;
   let wrote = false;
+  let prev: any = null;
+  // empty paragraphs after the first block are the item's empty lines: one
+  // extra blank line each (as at the top level), their caret at the start
+  // of that line
+  let empties: Array<[number, any]> = [];
+  const rec = (i: number, c: any) => {
+    out.recEl(item, i, n);
+    if (out.tracking) out.elMap.set(c, [out.pos()]);
+  };
   for (let i = 0; i < n; i++) {
     const c = item.get(i) as any;
-    out.recEl(item, i, n);
+    if (i > 0 && isEmptyParagraph(c)) {
+      empties.push([i, c]);
+      continue;
+    }
     const isList = c instanceof Y.XmlElement && /^(bulletList|orderedList|taskList)$/.test(c.nodeName);
     if (wrote) {
       out.nl();
-      if (!isList) out.nl();
+      const merge = !empties.length && listsWouldMerge(prev, c);
+      if (!isList || merge || empties.length) out.nl();
+      for (const [ei, ec] of empties) {
+        rec(ei, ec);
+        out.nl();
+      }
+      if (merge) writeListBreak(out);
     }
+    empties = [];
+    out.recEl(item, i, n);
     if (i === 0 && c instanceof Y.XmlElement && c.nodeName === "paragraph") {
       // "[ ] x" as the first text of a bullet item would turn it into a task
-      const buf = inlineBuf(c, "para");
-      if (listName !== "orderedList" && /^\[[ xX]\]( |$)/.test(buf.str)) {
+      const buf = inlineBuf(c, "para", true);
+      if (/^\[[ xX]\][ \t]/.test(buf.str)) {
         buf.str = "\\" + buf.str;
         shiftRecs(buf, 1);
       }
@@ -901,6 +1037,13 @@ function serializeItem(out: Out, item: Y.XmlElement, listName: string): void {
       serializeBlock(out, c, false);
     }
     wrote = true;
+    prev = c;
+  }
+  // (empty lines at the item's end: as before, each its own blank line)
+  for (const [ei, ec] of empties) {
+    out.nl();
+    out.nl();
+    rec(ei, ec);
   }
   out.recEl(item, n, n);
 }
@@ -918,9 +1061,18 @@ function serializeBlock(out: Out, node: any, _first: boolean): void {
   if (!(node instanceof Y.XmlElement)) return;
   const name = node.nodeName;
   switch (name) {
-    case "paragraph":
-      commitInline(out, inlineBuf(node, "para"));
+    case "paragraph": {
+      const buf = inlineBuf(node, "para");
+      // a paragraph of only spaces (a Docmost user starting a line with a
+      // space) would be a blank line — an empty paragraph: spell its first
+      // space as an entity (Obsidian shows a space)
+      if (buf.str && !buf.str.trim() && !buf.str.includes("\n")) {
+        buf.str = SPACE_ENTITY + buf.str.slice(1);
+        shiftRecs(buf, SPACE_ENTITY.length - 1);
+      }
+      commitInline(out, buf);
       return;
+    }
     case "heading": {
       const lvl = Math.max(1, Math.min(6, Number(attr(node, "level") ?? 1)));
       out.write("#".repeat(lvl) + " ");
@@ -958,7 +1110,7 @@ function serializeBlock(out: Out, node: any, _first: boolean): void {
     case "blockquote":
       out.write("> ");
       out.push("> ");
-      serializeChildren(out, node, false);
+      serializeQuotedChildren(out, node);
       out.pop();
       return;
     case "callout": {
@@ -966,7 +1118,7 @@ function serializeBlock(out: Out, node: any, _first: boolean): void {
       out.write(`> [!${type}]`);
       out.push("> ");
       if (node.length) out.nl();
-      serializeChildren(out, node, false);
+      serializeQuotedChildren(out, node);
       out.pop();
       return;
     }
@@ -1036,31 +1188,67 @@ export function serializeFragment(frag: Y.XmlFragment | Y.XmlElement, track = tr
   const blocks: Array<[number, number]> = [];
   const n = frag.length;
   let wrote = false;
-  for (let i = 0; i < n; i++) {
-    const c = frag.get(i) as any;
-    if (isEmptyParagraph(c)) {
-      // Docmost uses empty paragraphs as spacing; markdown can't spell them.
-      const p = wrote ? out.pos() + 2 : out.pos();
+  let prev: any = null;
+  // Empty paragraphs are the blank lines a Docmost user sees: each one is
+  // ONE extra blank line in markdown (between blocks: beyond the usual
+  // separating blank line; at the start/end: one line each).
+  let empties: Array<[number, any]> = [];
+  // write the pending empty paragraphs (their blank lines); `between` =
+  // a block follows, so the usual separating blank line comes first
+  const flushEmpties = (between: boolean) => {
+    if (wrote && between) {
+      out.nl();
+      out.nl();
+    }
+    // (at the end: one newline per empty line, as Obsidian's editor shows
+    // `x\n` as "x" and an empty line)
+    for (const [i, c] of empties) {
+      // an empty line's caret position is the start of its line: between
+      // blocks / at the start that is before its newline, at the end after
+      let p = out.pos();
+      if (between || !wrote) out.nl();
+      else {
+        out.nl();
+        p = out.pos();
+      }
       if (track) {
         const arr = out.elMap.get(frag) ?? new Array(n + 1).fill(-1);
         arr[i] = p;
         out.elMap.set(frag, arr);
         out.elMap.set(c, [p]);
       }
-      blocks.push([p, p]);
+      blocks[i] = [p, p];
+    }
+    empties = [];
+  };
+  for (let i = 0; i < n; i++) {
+    const c = frag.get(i) as any;
+    if (isEmptyParagraph(c)) {
+      empties.push([i, c]);
+      blocks.push([0, 0]);
       continue;
     }
-    if (wrote) {
+    if (empties.length) flushEmpties(true);
+    else if (wrote) {
       out.nl();
       out.nl();
+      if (listsWouldMerge(prev, c)) writeListBreak(out);
     }
     out.recEl(frag, i, n);
     const start = out.pos();
     serializeBlock(out, c, true);
     blocks.push([start, out.s.length]);
     wrote = true;
+    prev = c;
   }
+  if (wrote && empties.length) flushEmpties(false);
   out.recEl(frag, n, n);
+  if (!wrote) {
+    // only empty paragraphs: an empty document (a caret in it is at 0)
+    out.s = "";
+    for (const b of blocks) b[0] = b[1] = 0;
+    if (track) for (const [, c] of empties) out.elMap.set(c, [0]);
+  }
   // empty-paragraph positions past the end of the text clamp to it
   const len = out.s.length;
   for (const b of blocks) {
@@ -1107,8 +1295,11 @@ export function markdownToPmDoc(md: string): PMNode {
 
 // ---- parser: markdown -> ProseMirror JSON --------------------------------------------
 
+// Lines are parsed RAW: tabs are only expanded where indentation is
+// measured (Obsidian indents nested lists with tabs), so the bodies of
+// fenced code and $$ math keep their tabs (Makefiles, Go, ...).
 function expandTabs(line: string): string {
-  // leading tabs only (Obsidian indents nested lists with tabs)
+  // leading tabs only
   const m = line.match(/^[\t ]*/)![0];
   if (!m.includes("\t")) return line;
   let col = 0;
@@ -1116,8 +1307,41 @@ function expandTabs(line: string): string {
   return " ".repeat(col) + line.slice(m.length);
 }
 
+// Column of the first non-blank character (tabs to the next multiple of 4).
 function indentOf(line: string): number {
-  return line.match(/^ */)![0].length;
+  let col = 0;
+  for (const ch of line) {
+    if (ch === " ") col++;
+    else if (ch === "\t") col += 4 - (col % 4);
+    else break;
+  }
+  return col;
+}
+
+// `line` without its first `n` columns of leading whitespace. Spaces are
+// removed as they are; a tab that straddles column n is split into spaces
+// (and the leading whitespace after it expanded, to keep its alignment).
+// Tabs past column n are kept verbatim, so a code line written as
+// "<item indent>\tfoo" yields "\tfoo".
+function sliceCols(line: string, n: number): string {
+  let col = 0;
+  let i = 0;
+  while (col < n && i < line.length) {
+    const ch = line[i];
+    if (ch === " ") {
+      col++;
+      i++;
+    } else if (ch === "\t") {
+      const w = 4 - (col % 4);
+      if (col + w <= n) {
+        col += w;
+        i++;
+      } else {
+        return expandTabs(" ".repeat(col + w) + line.slice(i + 1)).slice(n);
+      }
+    } else break;
+  }
+  return line.slice(i);
 }
 
 function isBlank(line: string): boolean {
@@ -1132,52 +1356,163 @@ interface ListMarker {
   rest: string;
 }
 
-function listMarker(line: string): ListMarker | null {
-  const m = line.match(/^( *)([-*+]|\d{1,9}[.)])( +|$)(.*)$/);
+function listMarker(raw: string): ListMarker | null {
+  const line = expandTabs(raw);
+  // as Obsidian's editor: a marker needs whitespace after it ("-" alone,
+  // "1." alone are plain text while you type)
+  const m = line.match(/^( *)([-*+]|\d{1,9}[.)])([ \t]+)(.*)$/);
   if (!m) return null;
   const indent = m[1].length;
   const ordered = /\d/.test(m[2]);
-  let spaces = m[3].length;
+  // the gap after the marker, a tab reaching the next tab stop ("-\tx")
+  let col = indent + m[2].length;
+  const start = col;
+  for (const ch of m[3]) col = ch === "\t" ? col + 4 - (col % 4) : col + 1;
+  const ws = col - start;
+  let spaces = ws;
   if (spaces > 4) spaces = 1;
-  if (spaces === 0) spaces = 1;
   // "---" / "***" are rules, not list items
   if (!ordered && /^ *([-*+])( *\1){2,} *$/.test(line)) return null;
-  const rest = m[3].length > 4 ? " ".repeat(m[3].length - 1) + m[4] : m[4];
+  const rest = ws > 4 ? " ".repeat(ws - 1) + m[4] : m[4];
   return { indent, ordered, num: ordered ? parseInt(m[2], 10) : 0, contentCol: indent + m[2].length + spaces, rest };
 }
 
+const SPACE_ENTITY = "&#32;";
+const SPACE_PARA_RE = /^&#32;([ \t]*)$/;
 const FENCE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
 const HR_RE = /^ {0,3}([-*_])( *\1){2,} *$/;
-const HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t](.*))?$/;
+const HEADING_RE = /^(#{1,6})(?: (.*))?$/; // as Obsidian: no indent, a space after
 const DELIM_ROW_RE = /^ *\|? *:?-+:? *(\| *:?-+:? *)*\|? *$/;
 const DIV_PH_RE = /^<div data-docmost="([^"]*)">(.*)<\/div>\s*$/;
 const EMBED_LINE_RE = /^ {0,3}!\[([^\]\n]*)\]\((<[^>\n]*>|[^)\s]*)(?:\s+"[^"]*")?\)\s*$/;
 const WIKI_EMBED_LINE_RE = /^ {0,3}!\[\[([^\]\n]+)\]\]\s*$/;
+// ![[x]] whose target is a note (a page, "x.md", or no file extension) is
+// an Obsidian transclusion, not a file embed.
+function isNoteEmbed(inner: string): boolean {
+  const target = inner.split("|")[0].split("#")[0].trim();
+  if (!target) return true;
+  if (/\.md$/i.test(target) || !/\.[^./\\]+$/.test(target)) return true;
+  return !!linkToPage(target);
+}
+
+function isFileWikiEmbedLine(line: string): boolean {
+  const m = line.match(WIKI_EMBED_LINE_RE);
+  return !!m && !isNoteEmbed(m[1]);
+}
+
+// Separator between two adjacent lists that would otherwise parse as one
+// (e.g. two numbered lists split by an empty Docmost paragraph). Invisible
+// in Obsidian's reading view; the parser drops it.
+const LIST_BREAK = "<!-- -->";
+// Page mentions written as `![[Page]]` in Obsidian carry this id prefix.
+export const EMBED_MENTION_PREFIX = "obsidian-embed-";
+// …and `[[Page#Heading]]` keeps its heading after this marker in the id.
+export const MENTION_ANCHOR = "~h~";
+const LIST_BREAK_RE = /^ {0,3}<!--\s*-->\s*$/;
+
 const FILE_LINK_LINE_RE = /^ {0,3}(?:\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]|\[([^\]\n]*)\]\((<[^>\n]*>|[^)\s]*)\))\s*$/;
+
+function literalBlockStart(line: string): string {
+  if (!(listMarker(line) || /^ {0,3}>/.test(line) || HEADING_RE.test(line))) return line;
+  const om = line.match(/^( *)(\d{1,9})([.)])/);
+  if (om) return om[1] + om[2] + "\\" + line.slice(om[0].length - 1);
+  const lead = line.match(/^ */)![0];
+  return lead + "\\" + line.slice(lead.length);
+}
 
 function startsBlock(line: string, next?: string): boolean {
   if (FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)) return true;
   if (/^ {0,3}>/.test(line)) return true;
   if (/^ {0,3}\$\$/.test(line)) return true;
-  if (DIV_PH_RE.test(line) || EMBED_LINE_RE.test(line) || WIKI_EMBED_LINE_RE.test(line)) return true;
+  if (DIV_PH_RE.test(line) || EMBED_LINE_RE.test(line) || isFileWikiEmbedLine(line)) return true;
+  if (LIST_BREAK_RE.test(line) || line === EMPTY_PARA) return true;
   const lm = listMarker(line);
-  if (lm && lm.indent < 4 && (lm.rest.trim() !== "" || false)) return true;
-  if (next !== undefined && line.includes("|") && DELIM_ROW_RE.test(next) && next.includes("-")) return true;
+  // Obsidian: even an empty item ("- ") starts a list under a paragraph
+  if (lm && lm.indent < 4) return true;
+  if (next !== undefined && line.includes("|") && DELIM_ROW_RE.test(expandTabs(next)) && next.includes("-")) return true;
   return false;
 }
 
 export function parseMarkdown(md: string): PMNode[] {
-  const lines = md.replace(/\r\n?/g, "\n").split("\n").map(expandTabs);
-  return parseBlocks(lines);
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  return parseBlocks(markEmptyParagraphs(lines), true);
 }
 
-function parseBlocks(lines: string[]): PMNode[] {
+// Internal line standing for one empty Docmost paragraph (never written).
+const EMPTY_PARA = "\uE000docmost-empty-paragraph\uE000";
+
+// Top-level blank-line runs → empty paragraphs (the inverse of the
+// serializer): k extra blank lines between two blocks, or k blank lines at
+// the start/end, are k empty paragraphs. Runs inside code fences / math,
+// or followed by an indented continuation line, are left alone.
+function markEmptyParagraphs(lines: string[], quoted = false): string[] {
+  const out: string[] = [];
+  let fence: string | null = null;
+  let math = false;
+  let seenContent = false;
+  let inList = false;
+  let i = 0;
+  const n = lines.length;
+  if (n === 1 && lines[0] === "") return lines;
+  while (i < n) {
+    const line = lines[i];
+    if (fence !== null || math) {
+      out.push(line);
+      if (fence !== null) {
+        const fm = line.match(FENCE_RE);
+        if (fm && fm[2][0] === fence[0] && fm[2].length >= fence.length && !fm[3].trim()) fence = null;
+      } else if (/\$\$\s*$/.test(line)) math = false;
+      i++;
+      continue;
+    }
+    if (!isBlank(line)) {
+      const fm = line.match(FENCE_RE);
+      if (fm && !(fm[2][0] === "`" && fm[3].includes("`"))) fence = fm[2];
+      else if (/^ {0,3}\$\$\s*$/.test(line)) math = true;
+      out.push(line);
+      seenContent = true;
+      // (in a list: from a marker line on, through its indented lines)
+      inList = listMarker(line) !== null || (inList && /^\s/.test(line));
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && isBlank(lines[j])) j++;
+    const run = j - i;
+    let k: number;
+    let contInItem = false;
+    if (!seenContent) k = run; // leading
+    // trailing: the first newline only ends the file's last line (inside a
+    // quote every ">" line is a line)
+    // (Obsidian's editor shows `x\n` as two lines: the newline makes an
+    // empty last line, as in Docmost)
+    else if (j >= n) k = run;
+    // an indented line continuing a list item (blank lines inside the item);
+    // not a line after a paragraph, nor one indented by a single tab, which
+    // Obsidian shows as a line of its own (a tab counts as one column)
+    else if ((contInItem = /^\s/.test(lines[j]) && inList && (listMarker(lines[j]) !== null || lines[j].match(/^[ \t]*/)![0].length >= 2))) k = 0;
+    else k = run - 1;
+    if (seenContent && j < n) out.push("");
+    // (inside a list item: keep every blank line, the item counts its own)
+    if (contInItem) for (let e = 1; e < run; e++) out.push("");
+    for (let e = 0; e < k; e++) out.push(EMPTY_PARA, "");
+    i = j;
+  }
+  return out;
+}
+
+function parseBlocks(lines: string[], top = false): PMNode[] {
   const out: PMNode[] = [];
   let i = 0;
   const n = lines.length;
   while (i < n) {
     const line = lines[i];
     if (isBlank(line)) {
+      i++;
+      continue;
+    }
+    if (line === EMPTY_PARA) {
+      out.push({ type: "paragraph" });
       i++;
       continue;
     }
@@ -1273,9 +1608,21 @@ function parseBlocks(lines: string[]): PMNode[] {
       } catch {}
     }
 
+    if (LIST_BREAK_RE.test(line)) {
+      i++;
+      continue;
+    }
+
     const em = line.match(EMBED_LINE_RE) ?? null;
     const wem = em ? null : line.match(WIKI_EMBED_LINE_RE);
-    if (em || wem) {
+    if (wem && isNoteEmbed(wem[1]) && !linkToPage(wem[1].split("|")[0].split("#")[0].trim()) && (i + 1 >= n || isBlank(lines[i + 1]) || startsBlock(lines[i + 1], lines[i + 2]))) {
+      // note transclusion: kept as literal text so it round-trips exactly
+      // (Docmost has no transclusion; never a broken attachment card)
+      out.push({ type: "paragraph", content: [{ type: "text", text: line.trim() }] });
+      i++;
+      continue;
+    }
+    if (em || (wem && !isNoteEmbed(wem[1]))) {
       let alt: string;
       let target: string;
       if (em) {
@@ -1309,9 +1656,25 @@ function parseBlocks(lines: string[]): PMNode[] {
     if (/^ {0,3}>/.test(line)) {
       const inner: string[] = [];
       let j = i;
-      while (j < n && /^ {0,3}>/.test(lines[j])) {
-        inner.push(lines[j].replace(/^ {0,3}> ?/, ""));
-        j++;
+      for (;;) {
+        while (j < n && /^ {0,3}>/.test(lines[j])) {
+          inner.push(lines[j].replace(/^ {0,3}> ?/, ""));
+          j++;
+        }
+        // lazy continuation: Obsidian's editor shows a plain line right
+        // after ANY quote line quoted (after `> `, `> - x`, `> # h` too)
+        const lastIn = inner[inner.length - 1];
+        // (a line that is only an embed is drawn as a block of its own,
+        // outside the quote)
+        if (j < n && !isBlank(lines[j]) && lines[j] !== EMPTY_PARA && !startsBlock(lines[j], lines[j + 1]) && !FENCE_RE.test(lastIn) && !WIKI_EMBED_LINE_RE.test(lines[j]) && !EMBED_LINE_RE.test(lines[j])) {
+          // (its indentation goes, unless without it the line would start a
+          // block: `\t- x` there is text, not a bullet)
+          const lazy = lines[j].trimStart();
+          inner.push(startsBlock(lazy) ? lines[j] : lazy);
+          j++;
+          continue;
+        }
+        break;
       }
       i = j;
       const head = inner[0].match(/^\[!([A-Za-z0-9_-]+)\]([+-]?)[ \t]*(.*)$/);
@@ -1334,19 +1697,19 @@ function parseBlocks(lines: string[]): PMNode[] {
         const type = CALLOUT_TYPES.has(kind) ? kind : CALLOUT_ALIASES[kind] ?? "info";
         const bodyLines = inner.slice(1);
         if (head[3].trim()) bodyLines.unshift(head[3]);
-        let body = parseBlocks(bodyLines);
+        let body = parseBlocks(markEmptyParagraphs(bodyLines, true));
         if (!body.length) body = [{ type: "paragraph" }];
         out.push({ type: "callout", attrs: { type }, content: body });
         continue;
       }
-      let body = parseBlocks(inner);
+      let body = parseBlocks(markEmptyParagraphs(inner, true));
       if (!body.length) body = [{ type: "paragraph" }];
       out.push({ type: "blockquote", content: body });
       continue;
     }
 
     // GFM table
-    if (i + 1 < n && line.includes("|") && DELIM_ROW_RE.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+    if (i + 1 < n && line.includes("|") && DELIM_ROW_RE.test(expandTabs(lines[i + 1])) && lines[i + 1].includes("-")) {
       const header = splitRow(line);
       const cols = header.length;
       const rows: string[][] = [];
@@ -1376,7 +1739,8 @@ function parseBlocks(lines: string[]): PMNode[] {
 
     // lists
     const lm = listMarker(line);
-    if (lm) {
+    // top level: four spaces / a tab before "- x" is plain text in Obsidian
+    if (lm && !(top && lm.indent >= 4)) {
       const [nodes, next] = parseList(lines, i, lm);
       out.push(...nodes);
       i = next;
@@ -1391,7 +1755,13 @@ function parseBlocks(lines: string[]): PMNode[] {
       j++;
     }
     i = j;
-    const content = parseInline(para.join("\n"), "para");
+    const ws = para.length === 1 ? para[0].match(SPACE_PARA_RE) : null;
+    // (a later line that is only the space entity, after a line break: the
+    // same space Obsidian shows)
+    const SP = "\uE000";
+    const joined = para.map((l, k) => (k > 0 && SPACE_PARA_RE.test(l) ? SP + l.match(SPACE_PARA_RE)![1] : l)).join("\n");
+    let content: PMNode[] = ws ? [{ type: "text", text: " " + ws[1] }] : parseInline(joined, "para");
+    if (joined.includes(SP)) content = content.map((c) => (c.type === "text" && c.text!.includes(SP) ? { ...c, text: c.text!.split(SP).join(" ") } : c));
     const p: PMNode = { type: "paragraph" };
     if (content.length) p.content = content;
     out.push(p);
@@ -1479,7 +1849,7 @@ function embedNode(target: string, altRaw: string): PMNode {
 
 function parseList(lines: string[], start: number, first: ListMarker): [PMNode[], number] {
   const n = lines.length;
-  type Item = { lines: string[]; task: boolean; checked: boolean };
+  type Item = { lines: string[]; task: boolean; checked: boolean; num: number };
   const items: Item[] = [];
   let i = start;
   let cur: ListMarker = first;
@@ -1502,34 +1872,42 @@ function parseList(lines: string[], start: number, first: ListMarker): [PMNode[]
         continue;
       }
       const ind = indentOf(l);
+      // Obsidian's editor counts a tab as ONE column when deciding whether
+      // a plain line continues the item ("- a\n\tb": b is a line of its
+      // own; "\t\tb", "\t  b", " \tb" continue it)
+      const ws = l.match(/^[ \t]*/)![0];
+      if (ws.includes("\t") && ws.length < mk.contentCol && !listMarker(l)) break;
       if (ind >= mk.contentCol) {
         for (let b = 0; b < pendingBlank; b++) itemLines.push("");
         pendingBlank = 0;
-        itemLines.push(l.slice(mk.contentCol));
+        itemLines.push(sliceCols(l, mk.contentCol));
         j++;
         continue;
       }
       const nm = listMarker(l);
       if (nm) break; // sibling item or the end of this list
-      if (pendingBlank === 0 && !startsBlock(l, lines[j + 1]) && !isBlank(itemLines[itemLines.length - 1] ?? "")) {
-        // lazy paragraph continuation
-        itemLines.push(l.trimStart());
-        j++;
-        continue;
-      }
+      // no lazy continuation: Obsidian's editor shows an unindented line
+      // after a list item as a line of its own, not part of the item
       break;
     }
     let task = false;
     let checked = false;
-    if (!ordered) {
-      const tm = itemLines[0].match(/^\[([ xX])\](?: (.*)|$)/);
+    {
+      // "- [ ]" alone is a bullet reading "[ ]"; it is a checkbox once
+      // whitespace follows (as in Obsidian — "1. [ ] x" is one too; Docmost
+      // has no numbered checklist, so it is a checklist item)
+      const tm = itemLines[0].match(/^\[([ xX])\][ \t](.*)$/);
       if (tm) {
         task = true;
         checked = tm[1] !== " ";
         itemLines[0] = tm[2] ?? "";
       }
     }
-    items.push({ lines: itemLines, task, checked });
+    // As in Obsidian's editor, a list item's first line holds no second
+    // marker: "- - x", "- 1. x", "- > x", "- # x" are items reading
+    // "- x", "1. x", "> x", "# x".
+    itemLines[0] = literalBlockStart(itemLines[0]);
+    items.push({ lines: itemLines, task, checked, num: mk.num });
     // continue with the next sibling only if it is a marker of this list
     let k = j;
     while (k < n && isBlank(lines[k])) k++;
@@ -1544,12 +1922,25 @@ function parseList(lines: string[], start: number, first: ListMarker): [PMNode[]
   const nodes: PMNode[] = [];
   let group: PMNode | null = null;
   for (const it of items) {
-    let body = parseBlocks(it.lines);
+    // an empty marker line ("- " then an indented line): Obsidian's editor
+    // shows the item empty and the text on a line of its own below it
+    const emptyFirst = it.lines.length > 1 && it.lines[0] === "" && it.lines.slice(1).some((l) => l.trim());
+    // (blank lines inside the item beyond the separating one are Docmost's
+    // empty lines in the item, as at the top level; none at its end)
+    const itemBlocks = (ls: string[]) => {
+      let e = ls.length;
+      while (e > 0 && isBlank(ls[e - 1])) e--;
+      return parseBlocks(markEmptyParagraphs(ls.slice(0, e), true));
+    };
+    // (after an empty first line, one blank line is only the separator)
+    const afterEmpty = it.lines.slice(1);
+    if (afterEmpty.length && isBlank(afterEmpty[0])) afterEmpty.shift();
+    let body = emptyFirst ? [{ type: "paragraph" } as PMNode, ...itemBlocks(afterEmpty)] : itemBlocks(it.lines);
     if (!body.length || body[0].type !== "paragraph") body = [{ type: "paragraph" }, ...body];
-    const listType = ordered ? "orderedList" : it.task ? "taskList" : "bulletList";
+    const listType = it.task ? "taskList" : ordered ? "orderedList" : "bulletList";
     if (!group || group.type !== listType) {
       group = { type: listType, content: [] };
-      if (ordered) group.attrs = { start: nodes.length === 0 ? first.num : 1 };
+      if (listType === "orderedList") group.attrs = { start: nodes.length === 0 ? first.num : it.num };
       nodes.push(group);
     }
     const item: PMNode = it.task
@@ -1747,13 +2138,19 @@ function parseInline(s: string, mode: InlineMode | "para", marks: PMMark[] = [])
         const inner = s.slice(i + 2, end);
         const [target, ...labelParts] = inner.split("|");
         const page = linkToPage(target.split("#")[0].trim());
+        const anchor = target.includes("#") ? target.slice(target.indexOf("#") + 1).trim() : "";
         if (page) {
           const label = labelParts.join("|") || page.label || target;
+          // `![[Page]]` (an Obsidian embed): Docmost has no transclusion,
+          // so it is a normal page mention there, marked in its (hidden)
+          // id so Obsidian gets its `!` back
+          const embed = s[i - 1] === "!" && s[i - 2] !== "\\" && buf.endsWith("!") && isNoteEmbed(inner);
+          if (embed) buf = buf.slice(0, -1);
           pushNodes([
             {
               type: "mention",
               attrs: {
-                id: randomId(),
+                id: (embed ? EMBED_MENTION_PREFIX : "") + randomId() + (anchor ? MENTION_ANCHOR + encodeURIComponent(anchor) : ""),
                 label,
                 entityType: "page",
                 entityId: page.pageId,
@@ -1892,9 +2289,17 @@ export function yPositionToMdOffset(frag: Y.XmlFragment, type: any, index: numbe
   const r = serializeFragment(frag, true);
   if (type instanceof Y.XmlText) {
     const arr = r.textMap.get(type);
-    if (!arr) return null;
-    const v = arr[Math.max(0, Math.min(index, arr.length - 1))];
-    return v >= 0 ? v : null;
+    const v = arr ? arr[Math.max(0, Math.min(index, arr.length - 1))] : -1;
+    if (v >= 0) return v;
+    // a text emptied by its user (the line deleted word by word): the
+    // caret is on that, now empty, line
+    let el: any = type.parent;
+    while (el instanceof Y.XmlElement) {
+      const ea = r.elMap.get(el);
+      if (ea && ea[0] >= 0) return ea[0];
+      el = el.parent;
+    }
+    return null;
   }
   const arr = r.elMap.get(type);
   if (!arr) return null;
@@ -1909,36 +2314,184 @@ export function mdOffsetToYPosition(
   offset: number,
 ): { type: Y.AbstractType<any>; index: number } | null {
   const r = serializeFragment(frag, true);
-  let best: { type: Y.AbstractType<any>; index: number; d: number } | null = null;
+  // every caret stop the document has: each character boundary of each
+  // text, and each empty textblock (an empty line in Docmost)
+  const stops: Array<{ pos: number; type: any; index: number }> = [];
   for (const [t, arr] of r.textMap) {
-    const len = arr.length - 1;
-    const a = arr[0];
-    const b = arr[len];
-    if (a < 0 || b < 0) continue;
-    if (offset >= a && offset <= b) {
-      // largest k with arr[k] <= offset; positions inside syntax between
-      // two characters snap to the boundary after the earlier one
-      let lo = 0;
-      let hi = len;
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (arr[mid] <= offset) lo = mid;
-        else hi = mid - 1;
-      }
-      const idx = arr[lo] === offset ? lo : Math.min(len, lo + 1);
-      return { type: t, index: idx };
-    }
-    const d = offset < a ? a - offset : offset - b;
-    if (!best || d < best.d) best = { type: t, index: offset < a ? 0 : len, d };
+    for (let k = 0; k < arr.length; k++) if (arr[k] >= 0) stops.push({ pos: arr[k], type: t, index: k });
   }
-  if (best) return { type: best.type, index: best.index };
-  // no text at all: nearest empty textblock
   for (const [el, arr] of r.elMap) {
     if (!(el instanceof Y.XmlElement) || !TEXTBLOCKS.has(el.nodeName)) continue;
-    const d = Math.abs((arr[0] ?? 0) - offset);
-    if (!best || d < best.d) best = { type: el, index: 0, d };
+    if (inlineIsEmpty(el)) {
+      if (arr[0] >= 0) stops.push({ pos: arr[0], type: el, index: 0 });
+      continue;
+    }
+    // before / after an inline node (a mention, a line break, an image):
+    // a line starting with a link has no text to put the caret in
+    for (let k = 0; k < arr.length; k++) {
+      if (arr[k] < 0) continue;
+      const prev = k > 0 ? el.get(k - 1) : null;
+      const next = k < el.length ? el.get(k) : null;
+      if ((prev && !(prev instanceof Y.XmlText)) || (next && !(next instanceof Y.XmlText))) {
+        stops.push({ pos: arr[k], type: el, index: k });
+      }
+    }
   }
-  return best ? { type: best.type, index: best.index } : null;
+  if (!stops.length) return null;
+  // at the same place a text's own boundary wins (sorted last)
+  stops.sort((x, y) => x.pos - y.pos || (x.type instanceof Y.XmlText ? 1 : 0) - (y.type instanceof Y.XmlText ? 1 : 0));
+  // exact stop: prefer the empty textblock / start of the LATER text at a
+  // boundary shared with the end of an earlier one only on the same line
+  let lo = 0;
+  let hi = stops.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (stops[mid].pos <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  const before = stops[lo].pos <= offset ? stops[lo] : null;
+  const after = before ? stops.find((x, i) => i > lo && x.pos >= offset) ?? null : stops[0];
+  if (before && before.pos === offset) return { type: before.type, index: before.index };
+  if (!before) return { type: after!.type, index: after!.index };
+  if (!after) return { type: before.type, index: before.index };
+  const md = r.md;
+  const nlBefore = md.slice(before.pos, offset).includes("\n");
+  const nlAfter = md.slice(offset, after.pos).includes("\n");
+  // syntax after text on the same line (`**`, `]]`) → end of that text;
+  // a line prefix (`- `, `1. `, `> `, `# `) → start of the line's text
+  if (!nlBefore) {
+    // inside closing syntax right after a character (`**`, `](url)`): the
+    // caret is after that character
+    if (before.type instanceof Y.XmlText && offset > before.pos && before.index < (before.type as Y.XmlText).length) {
+      return { type: before.type, index: before.index + 1 };
+    }
+    return { type: before.type, index: before.index };
+  }
+  if (!nlAfter) return { type: after.type, index: after.index };
+  const lineStart = md.lastIndexOf("\n", offset - 1) + 1;
+  const lineEnd = md.indexOf("\n", offset);
+  const lineText = md.slice(lineStart, lineEnd < 0 ? md.length : lineEnd);
+  const inCode = (st: { type: any }) => st.type instanceof Y.XmlText && (st.type.parent as any)?.nodeName === "codeBlock";
+  // a fence line: the closing one belongs to the code above, the opening
+  // one to the code below
+  if (/^ {0,3}(`{3,}|~{3,})/.test(lineText)) {
+    if (inCode(before) && before.type !== after.type) return { type: before.type, index: before.index };
+    if (inCode(after)) return { type: after.type, index: after.index };
+  }
+  // a blank line next to an empty Docmost line: that line (what both users
+  // see as "the empty line under the list")
+  const emptyBlock = (st: { type: any }) => st.type instanceof Y.XmlElement && TEXTBLOCKS.has(st.type.nodeName) && inlineIsEmpty(st.type);
+  if (!lineText.trim()) {
+    const blankTo = (a: number, b: number) => !md.slice(a, b).replace(/\n/g, "").trim();
+    if (emptyBlock(after) && blankTo(offset, after.pos)) return { type: after.type, index: after.index };
+    if (emptyBlock(before) && blankTo(before.pos, offset)) return { type: before.type, index: before.index };
+  }
+  // a syntax-only / blank line: the nearer one
+  const pick = offset - before.pos <= after.pos - offset ? before : after;
+  return { type: pick.type, index: pick.index };
+}
+
+// Caret offsets between two spellings of the same note: the editor's text
+// (tabs, `*` bullets, loose lists…) and the serializer's markdown. Equal
+// characters are aligned (prefix/suffix, then an LCS of the middle); an
+// offset maps through the nearest aligned character before it.
+export function offsetMapper(from: string, to: string): (o: number) => number {
+  if (from === to) return (o) => o;
+  let p = 0;
+  const min = Math.min(from.length, to.length);
+  while (p < min && from.charCodeAt(p) === to.charCodeAt(p)) p++;
+  let s = 0;
+  while (s < from.length - p && s < to.length - p && from.charCodeAt(from.length - 1 - s) === to.charCodeAt(to.length - 1 - s)) s++;
+  const A = from.slice(p, from.length - s);
+  const B = to.slice(p, to.length - s);
+  // aligned pairs inside the middle (indices relative to the middle)
+  const pairs: Array<[number, number]> = [];
+  if (A.length && B.length && A.length * B.length <= 4_000_000) {
+    const m = A.length;
+    const n = B.length;
+    const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+    for (let i = m - 1; i >= 0; i--)
+      for (let j = n - 1; j >= 0; j--)
+        dp[i][j] = A.charCodeAt(i) === B.charCodeAt(j) ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (A.charCodeAt(i) === B.charCodeAt(j)) {
+        pairs.push([i, j]);
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
+      else j++;
+    }
+  }
+  return (o: number) => {
+    if (o >= from.length) return to.length; // the end is the end
+    if (o < p) return o;
+    if (o === p && !A.length) {
+      // blank lines inserted right before the line the caret starts: the
+      // caret stays at the start of its text, after them
+      if ((o === 0 || from[o - 1] === "\n") && o < from.length && from[o] !== "\n" && B.endsWith("\n") && !B.trim()) return o + B.length;
+      return o;
+    }
+    if (o > from.length - s || (o === from.length - s && A.length === 0)) return o - from.length + to.length;
+    const k = o - p;
+    if (!pairs.length) return p + Math.round((k * B.length) / Math.max(1, A.length));
+    // a caret sits BEFORE the character at k: if that one is aligned, the
+    // caret goes before its partner (start of a list line stays there);
+    // otherwise after the partner of the last aligned character before k
+    {
+      let a = 0;
+      let b = pairs.length - 1;
+      while (a < b) {
+        const mid = (a + b) >> 1;
+        if (pairs[mid][0] < k) a = mid + 1;
+        else b = mid;
+      }
+      // only at a line start (the unaligned stretch before it holds a line
+      // break): `word**| and` must still map to just after `word`
+      if (pairs[a][0] === k) {
+        const prev = a > 0 ? pairs[a - 1][0] : -1;
+        // (or at the start of a line's text, after its indentation)
+        const lineBefore = from.slice(from.lastIndexOf("\n", p + k - 1) + 1, p + k);
+        if (A.slice(prev + 1, k).includes("\n") || (p + k > 0 && from[p + k - 1] === "\n") || (lineBefore.length > 0 && !lineBefore.trim()))
+          return p + pairs[a][1];
+      }
+      // a caret inside a line's indentation (spelled with tabs on one side
+      // and spaces on the other): the start of that line's text, when that
+      // character is aligned (not at the line start itself: that stays put)
+      const lineBefore = from.slice(from.lastIndexOf("\n", p + k - 1) + 1, p + k);
+      if (lineBefore.length > 0 && !lineBefore.trim()) {
+        const ws = from.slice(p + k).match(/^[ \t]*/)![0].length;
+        const t = k + ws;
+        // (its text may start in the common suffix)
+        if (ws > 0 && t >= A.length && p + t < from.length && from[p + t] !== "\n") return p + t - from.length + to.length;
+        if (ws > 0 && t < A.length && A[t] !== "\n") {
+          const hit = pairs.find((q) => q[0] === t);
+          if (hit) return p + hit[1];
+        }
+      }
+    }
+    if (k === 0) return p;
+    // the end of the differing stretch: after the last aligned character
+    // and the closing syntax that follows it ("_it_|" is "*it*|"), but
+    // not past a line break
+    if (k >= A.length) {
+      const aligned = new Set(pairs.map((x) => x[1]));
+      let q = pairs[pairs.length - 1][1] + 1;
+      while (q < B.length && B[q] !== "\n" && !aligned.has(q)) q++;
+      return p + q;
+    }
+    // last aligned char before k → just after its partner; else first one
+    let lo = -1;
+    let hi = pairs.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (pairs[mid][0] < k) lo = mid;
+      else hi = mid - 1;
+    }
+    if (lo >= 0) return p + pairs[lo][1] + 1;
+    return p + Math.max(0, pairs[0][1] - (pairs[0][0] - k));
+  };
 }
 
 // ---- applying markdown to a live fragment ------------------------------------------
@@ -2025,9 +2578,9 @@ function patchChildren(oldP: any, newP: any, top: boolean): void {
   // indices (into oldAll) of children that take part in the alignment;
   // at the top level, empty paragraphs (Docmost spacing) are left alone
   const oldIdx: number[] = [];
-  for (let i = 0; i < oldAll.length; i++) if (!(top && isEmptyParagraph(oldAll[i]))) oldIdx.push(i);
+  for (let i = 0; i < oldAll.length; i++) oldIdx.push(i);
   const newIdx: number[] = [];
-  for (let i = 0; i < newKids.length; i++) if (!(top && isEmptyParagraph(newKids[i]))) newIdx.push(i);
+  for (let i = 0; i < newKids.length; i++) newIdx.push(i);
   const oldSig = oldIdx.map((i) => sigOf(oldAll[i], cache));
   const newSig = newIdx.map((i) => sigOf(newKids[i], cache));
   const pairs = lcs(oldSig, newSig);
@@ -2069,12 +2622,25 @@ function attrEq(a: any, b: any): boolean {
   return String(a) === String(b);
 }
 
+// Identity of the file an embed node points at: the attachment id of a
+// Docmost file URL, else the src/url itself.
+const FILE_ID_RE = /\/api\/files\/(?:public\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//i;
+
+function embedRef(el: Y.XmlElement): string {
+  const src = String((el.nodeName === "attachment" ? el.getAttribute("url") : el.getAttribute("src")) ?? "");
+  const m = src.match(FILE_ID_RE);
+  return m ? "id:" + m[1].toLowerCase() : "src:" + src;
+}
+
 function patchNode(old: any, neu: any): boolean {
   if (!(old instanceof Y.XmlElement) || !(neu instanceof Y.XmlElement)) return false;
   const name = old.nodeName;
   if (name !== neu.nodeName || !KNOWN.has(name)) return false;
   if (name === "table" && !tableShapeOk(old)) return false;
   if (name === "details" && (old.length !== 2 || neu.length !== 2)) return false;
+  // a different file (another target, or a re-upload) is a new node: its
+  // attachmentId/size/mime must come from the new upload, not the old one
+  if (EMBEDS.has(name) && embedRef(old) !== embedRef(neu)) return false;
   for (const [k, removable] of REP_ATTRS[name] ?? []) {
     const nv = neu.getAttribute(k) as any;
     const ov = old.getAttribute(k) as any;
@@ -2191,4 +2757,67 @@ function patchInline(old: Y.XmlElement, neu: Y.XmlElement): void {
     const c = old.get(ci) as any;
     if (c instanceof Y.XmlText && c.length === 0) old.delete(ci, 1);
   }
+}
+
+/**
+ * The editor text after the shared document went from `prev` to `md`
+ * (both its markdown): only that change is applied, placed into the
+ * editor's own text `current`, so the user's spelling elsewhere (tabs,
+ * `*` bullets, `_it_`, characters left unescaped) is kept. Falls back to
+ * `md` when the result would not mean the same as `md`.
+ */
+export function rebaseEditorText(current: string, prev: string | null, md: string): string {
+  if (prev === null) return md;
+  // canonical form: a second pass settles spelling choices (e.g. which
+  // characters an emphasis edge needs escaped) — converges in two rounds
+  const once = (t: string) => pmDocToMarkdown(markdownToPmDoc(t));
+  const norm = (t: string) => {
+    for (let k = 0; k < 5; k++) {
+      const u = once(t);
+      if (u === t) break;
+      t = u;
+    }
+    return t;
+  };
+  let want: string | null = null;
+  const same = (t: string) => {
+    if (t === md) return true;
+    want ??= norm(md);
+    try {
+      return norm(t) === want;
+    } catch {
+      return false;
+    }
+  };
+  if (prev === md) return same(current) ? current : md;
+  let i = 0;
+  const min = Math.min(prev.length, md.length);
+  while (i < min && prev.charCodeAt(i) === md.charCodeAt(i)) i++;
+  let j = 0;
+  while (j < prev.length - i && j < md.length - i && prev.charCodeAt(prev.length - 1 - j) === md.charCodeAt(md.length - 1 - j)) j++;
+  const map = offsetMapper(prev, current);
+  const ins = md.slice(i, md.length - j);
+  const a = map(i);
+  const b = Math.max(a, map(prev.length - j));
+  const cand = current.slice(0, a) + ins + current.slice(b);
+  if (same(cand)) return cand;
+  // the editor's rest is only whitespace (a blank line holding a stray
+  // space/tab): take the document's ending there
+  if (!current.slice(b).trim()) {
+    const c1 = current.slice(0, a) + md.slice(i);
+    if (same(c1)) return c1;
+  }
+  // added at the very end: before the editor's own trailing blank lines /
+  // final newline, which the document does not hold
+  // a change in the trailing blank lines (added at the end, or typed into a
+  // trailing empty line): after the editor's last real content, keeping
+  // its own spelling up to there ("* " keeps its space)
+  const tailRe = /(\n[ \t]*)+$/;
+  const pe = prev.replace(tailRe, "").length;
+  if (i >= pe) {
+    const ce = current.replace(tailRe, "").length;
+    const c2 = current.slice(0, ce) + md.slice(pe);
+    if (same(c2)) return c2;
+  }
+  return md;
 }

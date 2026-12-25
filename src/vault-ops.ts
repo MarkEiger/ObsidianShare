@@ -76,7 +76,10 @@ export class VaultOps {
       await this.pushTitle(m, newTitle);
       new Notice(`Docmost: retitled → "${newTitle}"`);
     } catch (e: any) {
-      new Notice(`Docmost: retitle failed — ${e?.message ?? e}`);
+      if (isNetworkError(e)) {
+        for (const x of this.engine.findAllByPageId(m.pageId)) x.m.title = newTitle;
+        await this.engine.addPending({ op: "title", pageId: m.pageId, spaceId: m.spaceId, title: newTitle });
+      } else new Notice(`Docmost: retitle failed — ${e?.message ?? e}`);
     }
     // Track where the file ends up so we can refresh its alias frontmatter
     // from the new title (so [[NewTitle]] resolves). Folders carry no alias.
@@ -204,7 +207,8 @@ export class VaultOps {
         await this.engine.save();
       } catch (e: any) {
         const msg = String(e?.message ?? e);
-        if (!/-> 404\b/.test(msg)) {
+        if (isNetworkError(e)) await this.engine.addPending({ op: "delete", pageId: m.pageId, spaceId: m.spaceId, title: m.title });
+        else if (!/-> 404\b/.test(msg)) {
           new Notice(`Docmost: remote trash failed — ${msg}`);
         }
       }
@@ -224,6 +228,7 @@ export class VaultOps {
         if (newSpace.spaceId !== m.spaceId) {
           await this.host.api().movePageToSpace(m.pageId, newSpace.spaceId);
           m.spaceId = newSpace.spaceId;
+          this.engine.setSubtreeSpace(m.pageId, newSpace.spaceId);
         }
         const position = await this.engine.computeEndPosition(newSpace.spaceId, newParentId);
         await this.host.api().movePage(m.pageId, position, newParentId);
@@ -251,7 +256,13 @@ export class VaultOps {
         new Notice(`Docmost: moved → "${m.title || file.basename}"`);
       }
     } catch (e: any) {
-      new Notice(`Docmost: rename/move failed — ${e.message ?? e}`);
+      if (isNetworkError(e)) {
+        if (moved) await this.engine.addPending({ op: "move", pageId: m.pageId, spaceId: m.spaceId });
+        if (baseChanged && !this.host.settings.idAsFilename) {
+          for (const x of this.engine.findAllByPageId(m.pageId)) x.m.title = file.basename;
+          await this.engine.addPending({ op: "title", pageId: m.pageId, spaceId: m.spaceId, title: file.basename });
+        }
+      } else new Notice(`Docmost: rename/move failed — ${e.message ?? e}`);
     }
   }
 
@@ -266,7 +277,7 @@ export class VaultOps {
     const newSpace = this.engine.spaceForPath(folder.path, this.host.settings.spaces);
 
     if (!m) {
-      if (newSpace) {
+      if (newSpace && !isSpaceRoot(folder.path, newSpace.folder)) {
         try {
           const parentPageId = await this.engine.ensureAncestorPages(
             folder.path,
@@ -328,6 +339,7 @@ export class VaultOps {
         if (newSpace.spaceId !== m.spaceId) {
           await this.host.api().movePageToSpace(m.pageId, newSpace.spaceId);
           m.spaceId = newSpace.spaceId;
+          this.engine.setSubtreeSpace(m.pageId, newSpace.spaceId);
         }
         const position = await this.engine.computeEndPosition(newSpace.spaceId, newParentId);
         await this.host.api().movePage(m.pageId, position, newParentId);
@@ -355,7 +367,9 @@ export class VaultOps {
         new Notice(`Docmost: folder moved → "${m.title || folder.name}"`);
       }
     } catch (e: any) {
-      new Notice(`Docmost: folder rename/move failed — ${e.message ?? e}`);
+      if (isNetworkError(e)) {
+        if (moved) await this.engine.addPending({ op: "move", pageId: m.pageId, spaceId: m.spaceId });
+      } else new Notice(`Docmost: folder rename/move failed — ${e.message ?? e}`);
     }
   }
 
@@ -379,6 +393,8 @@ export class VaultOps {
     if (this.engine.isAttachmentPath(folder.path)) return;
     const s = this.engine.spaceForFile(folder.path, this.host.settings.spaces);
     if (!s) return;
+    // The space folder itself is the space, not a page in it.
+    if (isSpaceRoot(folder.path, s.folder)) return;
     try {
       const parentPageId = await this.engine.ensureAncestorPages(folder.path, s.folder, s.spaceId);
       await this.engine.ensureFolderPage(folder.path, folder.name, s.spaceId, parentPageId);
@@ -407,6 +423,8 @@ export class VaultOps {
     } catch (e: any) {
       const msg = String(e?.message ?? e);
       if (/-> 404\b/.test(msg) || /not found/i.test(msg)) {
+      } else if (isNetworkError(e)) {
+        await this.engine.addPending({ op: "delete", pageId: m.pageId, spaceId: m.spaceId, title: m.title });
       } else {
         new Notice(`Docmost: delete failed — ${msg}`);
       }
@@ -431,6 +449,8 @@ export class VaultOps {
     } catch (e: any) {
       const msg = String(e?.message ?? e);
       if (/-> 404\b/.test(msg) || /not found/i.test(msg)) {
+      } else if (isNetworkError(e)) {
+        await this.engine.addPending({ op: "delete", pageId: top.pageId, spaceId: top.spaceId, title: top.title });
       } else {
         new Notice(`Docmost: folder delete failed — ${msg}`);
       }
@@ -457,4 +477,18 @@ export class VaultOps {
   async onModifyOther(file: TFile): Promise<void> {
     await this.engine.attachments?.onLocalModify(file);
   }
+}
+
+function isSpaceRoot(path: string, spaceFolder: string): boolean {
+  return normalizePath(path).replace(/\/+$/, "").toLowerCase() === normalizePath(spaceFolder).replace(/\/+$/, "").toLowerCase();
+}
+
+// No HTTP status (connection refused, DNS, timeout) or a 5xx/408/429:
+// the server may take the operation later.
+export function isNetworkError(e: any): boolean {
+  const msg = String(e?.message ?? e);
+  const m = msg.match(/-> (\d{3})\b/);
+  if (!m) return true;
+  const st = Number(m[1]);
+  return st >= 500 || st === 408 || st === 429;
 }

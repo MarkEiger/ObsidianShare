@@ -11,6 +11,10 @@ export interface RemoteCursorSpec {
   color: string;
   anchor: number;
   head: number;
+  /** the caret is at a line drawn as a block (a whole-line embed): draw it above / below that block */
+  block?: "before" | "after";
+  /** draw after whatever ends at the caret (a widget replacing `<br>` / `]]`) */
+  after?: boolean;
 }
 
 // "#1098ad" → "#1098ad40" (25% alpha) for the selection wash; anything
@@ -22,11 +26,11 @@ function selectionColor(color: string): string {
 export const setRemoteCursors = StateEffect.define<RemoteCursorSpec[]>();
 
 class CursorWidget extends WidgetType {
-  constructor(private name: string, private color: string) {
+  constructor(private name: string, private color: string, private block?: "before" | "after") {
     super();
   }
   eq(other: CursorWidget): boolean {
-    return other.name === this.name && other.color === this.color;
+    return other.name === this.name && other.color === this.color && other.block === this.block;
   }
   toDOM(): HTMLElement {
     const wrap = document.createElement("span");
@@ -36,6 +40,25 @@ class CursorWidget extends WidgetType {
     wrap.style.marginLeft = "-1px";
     wrap.style.height = "1.1em";
     wrap.style.display = "inline-block";
+    if (this.block) {
+      // a zero-height row above / below an embed, the caret overlapping
+      // its top-left / bottom-left corner (no layout shift)
+      const row = document.createElement("div");
+      row.className = "docmost-remote-cursor-row";
+      row.style.height = "0";
+      row.style.position = "relative";
+      row.style.overflow = "visible";
+      wrap.style.position = "absolute";
+      wrap.style.left = "0";
+      wrap.style.top = this.block === "before" ? "0" : "-1.1em";
+      row.appendChild(wrap);
+      this.fillLabel(wrap);
+      return row;
+    }
+    this.fillLabel(wrap);
+    return wrap;
+  }
+  private fillLabel(wrap: HTMLElement): void {
     const label = document.createElement("span");
     label.textContent = this.name;
     label.style.position = "absolute";
@@ -50,7 +73,6 @@ class CursorWidget extends WidgetType {
     label.style.pointerEvents = "none";
     label.style.userSelect = "none";
     wrap.appendChild(label);
-    return wrap;
   }
   ignoreEvent(): boolean {
     return true;
@@ -77,10 +99,21 @@ export const remoteCursorField = StateField.define<DecorationSet>({
               }).range(from, to),
             );
           }
+          if (c.block) {
+            const line = tr.newDoc.lineAt(clamp(c.head));
+            ranges.push(
+              Decoration.widget({
+                widget: new CursorWidget(c.name, c.color, c.block),
+                block: true,
+                side: c.block === "before" ? -1 : 1,
+              }).range(c.block === "before" ? line.from : line.to),
+            );
+            continue;
+          }
           ranges.push(
             Decoration.widget({
               widget: new CursorWidget(c.name, c.color),
-              side: -1,
+              side: c.after ? 1 : -1,
             }).range(clamp(c.head)),
           );
         }

@@ -18,9 +18,25 @@ export interface FmSplit {
   fmLen: number; // fm.length — the offset where the body starts in the raw string
 }
 
+// A body that starts with a horizontal rule ("---\n\nIntro\n\n---\n...", e.g.
+// an untitled page) also matches FM_RE. Only a block that reads as YAML is
+// frontmatter: every non-blank line is a `key:` line, a `- item`, an
+// indented continuation or a comment, and at least one key is present.
+const YAML_KEY_RE = /^(?:"[^"\n]*"|'[^'\n]*'|[^\s#:"'\-[\]{},|>][^:\n]*?)[ \t]*:(?:[ \t]|$)/;
+
+function looksLikeYaml(inner: string): boolean {
+  let keys = 0;
+  for (const line of inner.split(/\r?\n/)) {
+    if (/^\s*$/.test(line) || /^\s*#/.test(line)) continue;
+    if (YAML_KEY_RE.test(line)) keys++;
+    else if (!/^\s*-(?:\s|$)/.test(line) && !/^\s+\S/.test(line)) return false;
+  }
+  return keys > 0;
+}
+
 export function splitFrontmatter(raw: string): FmSplit {
   const m = FM_RE.exec(raw);
-  if (!m) return { fm: "", body: raw, fmLen: 0 };
+  if (!m || !looksLikeYaml(m[1])) return { fm: "", body: raw, fmLen: 0 };
   return { fm: m[0], body: raw.slice(m[0].length), fmLen: m[0].length };
 }
 

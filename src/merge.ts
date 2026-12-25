@@ -241,9 +241,8 @@ export async function mergeViaCollab(
   localDirty: boolean,
   timeoutMs = 15000,
 ): Promise<ReconcileOutcome> {
-  const existing = client.get(pageId);
-  const session: CollabSession =
-    existing ?? (await client.open(pageId, { onRemoteMarkdown: () => {}, onStatus: () => {} }));
+  // shared session: reuse the editor's if open, release our hold at the end
+  const session: CollabSession = await client.open(pageId, { onRemoteMarkdown: () => {}, onStatus: () => {} });
   try {
     await waitFor(() => session.isSynced(), timeoutMs, "collab sync");
     if (session.isReadOnly()) throw new ReadOnlyPageError(pageId);
@@ -256,7 +255,7 @@ export async function mergeViaCollab(
     }
     return outcome;
   } finally {
-    if (!existing) session.close();
+    session.close();
   }
 }
 
